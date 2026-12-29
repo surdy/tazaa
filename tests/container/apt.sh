@@ -24,8 +24,10 @@ useradd -m tester
 as_user() { su tester -c "$*"; }
 cache=/home/tester/.cache/tazaa/apt.json
 
+# --force throughout: a source checked within its interval is otherwise skipped.
+
 # Never fetched: nothing to compare against, and status must say so.
-as_user "tazaa refresh"
+as_user "tazaa refresh --force"
 out=$(as_user "tazaa status")
 echo "$out"
 echo "$out" | grep -q "apt: up to date" || fail "expected nothing pending before any fetch"
@@ -33,7 +35,7 @@ echo "$out" | grep -q "never been fetched" || fail "expected never-fetched note"
 
 # Fresh lists: old image, so upgrades and security fixes are pending.
 apt-get update -qq >/dev/null
-as_user "tazaa refresh"
+as_user "tazaa refresh --force"
 out=$(as_user "tazaa status")
 echo "$out"
 echo "$out" | grep -Eq "apt: [0-9]+ updates" || fail "expected pending updates"
@@ -47,7 +49,7 @@ for p in /var/lib/apt/lists /var/lib/apt/lists/partial /var/lib/apt/periodic/upd
   [ -e "$p" ] && touch -d "10 days ago" "$p"
 done
 touch /var/run/reboot-required
-as_user "tazaa refresh"
+as_user "tazaa refresh --force"
 out=$(as_user "tazaa status")
 echo "$out"
 echo "$out" | grep -q "note: package lists are 10 days old" || fail "expected stale-lists note"
