@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use crate::cache::Cache;
 use crate::config::{self, Config, Enabled, Settings};
+use crate::install::HookRuns;
 use crate::refresh::ERROR_RETRY;
 use crate::report::{CacheEntry, Outcome};
 use crate::source::{self, Source, process};
@@ -28,11 +29,12 @@ use crate::source::{self, Source, process};
 // Keep in step with the names `tazaa install` uses (`src/install.rs`).
 pub const TIMER_UNIT: &str = "tazaa-refresh.timer";
 pub const SERVICE_UNIT: &str = "tazaa-refresh.service";
-/// Text whose presence in a shell rc file means the hook is installed: the
-/// `eval "$(tazaa init bash)"` line, or the pasted snippet's own call (not
-/// just any mention of `tazaa banner`, such as an alias).
-// Keep in step with the hook block `tazaa install` writes.
-const HOOK_MARKERS: [&str; 2] = ["tazaa init", "command tazaa banner"];
+/// Text whose presence in a shell rc file means a hook added by hand is
+/// there: the `eval "$(tazaa init bash)"` line, or the pasted snippet's own
+/// call, by name or by quoted path (not just any mention of `tazaa banner`,
+/// such as an alias). The block `tazaa install` writes is recognised first.
+// Keep in step with `tazaa init bash` (`src/hook.rs`).
+const HOOK_MARKERS: [&str; 3] = ["tazaa init", "command tazaa banner", "tazaa' banner"];
 /// Rc files bash reads at startup, relative to the home directory.
 const RC_FILES: [&str; 3] = [".bashrc", ".bash_profile", ".profile"];
 
@@ -117,6 +119,8 @@ pub struct UnitStatus {
 
 pub enum HookState {
     Installed(PathBuf),
+    /// The block `tazaa install` writes, in this file, and what it runs.
+    Block(PathBuf, HookRuns),
     NotInstalled,
 }
 
@@ -316,7 +320,29 @@ impl Diagnosis {
                 "tazaa install (or add `eval \"$(tazaa init bash)\"` to ~/.bashrc)",
             );
         }
-        if !self.on_path {
+        match &self.hook {
+            HookState::Block(_, HookRuns::Binary(exe)) if !crate::install::is_executable(exe) => {
+                add(
+                    Level::Warning,
+                    format!(
+                        "the shell hook runs {}, which is not there any more: no banner when a shell starts",
+                        clean(&exe.display().to_string())
+                    ),
+                    "tazaa install (run from where the binary is now)",
+                )
+            }
+            HookState::Block(_, HookRuns::ByName) => add(
+                Level::Info,
+                "the shell hook runs `tazaa` by name, which a login shell (ssh) on Debian or Ubuntu \
+                 does not find yet; reinstall it to run the binary by its full path"
+                    .into(),
+                "tazaa install",
+            ),
+            _ => {}
+        }
+        // The hook `tazaa install` writes runs the binary by its path.
+        let by_path = matches!(self.hook, HookState::Block(_, HookRuns::Binary(_)));
+        if !self.on_path && !by_path {
             add(
                 Level::Warning,
                 "`tazaa` is not on PATH, so the shell hook stays silent".into(),
@@ -586,6 +612,14 @@ fn hook_state(home: Option<&Path>) -> HookState {
     let Some(home) = home else {
         return HookState::NotInstalled;
     };
+    let block = RC_FILES.iter().find_map(|name| {
+        let path = home.join(name);
+        let text = std::fs::read_to_string(&path).ok()?;
+        Some(HookState::Block(path, crate::install::hook_runs(&text)?))
+    });
+    if let Some(block) = block {
+        return block;
+    }
     RC_FILES
         .iter()
         .map(|name| home.join(name))
@@ -683,7 +717,23 @@ pub fn render(d: &Diagnosis, now: u64, colour: bool) -> String {
         } => format!("{}, {} ({})", unit.enabled, unit.active, path.display()),
     };
     let hook = match &d.hook {
-        HookState::Installed(path) => format!("installed in {}", path.display()),
+        HookState::Installed(path) | HookState::Block(path, HookRuns::Other) => {
+            format!("installed in {}", path.display())
+        }
+        HookState::Block(path, HookRuns::Binary(exe)) => format!(
+            "installed in {}, runs {}{}",
+            path.display(),
+            exe.display(),
+            if crate::install::is_executable(exe) {
+                ""
+            } else {
+                " (missing)"
+            }
+        ),
+        HookState::Block(path, HookRuns::ByName) => format!(
+            "installed in {} (older form: runs `tazaa` by name)",
+            path.display()
+        ),
         HookState::NotInstalled => format!("not installed (looked in ~/{})", RC_FILES.join(", ~/")),
     };
     let binary = format!(

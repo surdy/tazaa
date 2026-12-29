@@ -96,20 +96,14 @@ install -Dm755 target/release/tazaa ~/.local/bin/tazaa
 
 ### Put it on PATH
 
-The shell hook runs `tazaa` by name from `~/.bashrc`, so the directory must
-be on PATH by the time bash reaches the end of `~/.bashrc`:
+So that you can type `tazaa`, its directory must be on PATH. (The shell
+hook does not need this: it runs the binary by its full path.)
 
 - `~/.cargo/bin`: rustup's installer adds it in `~/.bashrc`. With your
   distro's Rust, add `export PATH="$HOME/.cargo/bin:$PATH"` to `~/.bashrc`.
 - `~/.local/bin` on Fedora: the default `~/.bashrc` adds it.
-- `~/.local/bin` on Debian and Ubuntu: the default `~/.profile` adds it, but
-  only after it has read `~/.bashrc`, so a login shell (an ssh session)
-  would run the hook too early and show nothing. Add this line to
-  `~/.bashrc`:
-
-  ```sh
-  export PATH="$HOME/.local/bin:$PATH"
-  ```
+- `~/.local/bin` on Debian and Ubuntu: the default `~/.profile` adds it at
+  login if it exists, so log in again after creating it.
 
 Then, in a new shell, check that it is found:
 
@@ -143,17 +137,25 @@ This does two things, both for your user only:
    `tazaa-refresh.service`, which runs `tazaa refresh` at low priority, and
    `tazaa-refresh.timer`, which starts it a few minutes after your user
    session starts and then hourly. It enables the timer and starts a first
-   refresh. The service runs the binary by its full path; if you move the
-   binary, run `tazaa install` again.
+   refresh.
 2. It adds this block to the end of `~/.bashrc`:
 
    ```sh
    # >>> tazaa: show pending updates at shell start (added by `tazaa install`) >>>
-   eval "$(tazaa init bash 2>/dev/null)"
+   if [ -x '/home/you/.local/bin/tazaa' ]; then eval "$('/home/you/.local/bin/tazaa' init bash 2>/dev/null)"; fi
    # <<< tazaa <<<
    ```
 
-Running it again updates both in place. If `~/.bashrc` already runs
+Both run the binary by its full path, so the banner shows even where
+`~/.bashrc` runs before PATH is complete (an ssh login on Debian or Ubuntu).
+If `tazaa` was found through a symlink, the hook keeps the symlink, so
+re-pointing it at a new version needs nothing else. If you move or delete the
+binary, shells start silently and the timer skips its runs; run
+`tazaa install` again from the new place, and `tazaa doctor` reports a hook
+whose binary is gone.
+
+Running it again updates both in place, including a block written by an
+older version that ran `tazaa` by name. If `~/.bashrc` already runs
 `tazaa init` or `tazaa banner` outside the block, it is left alone.
 
 The hook prints the banner only in an interactive shell whose input and

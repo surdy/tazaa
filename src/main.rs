@@ -89,7 +89,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         Command::Init { shell } => {
-            print!("{}", hook::snippet(shell));
+            print!("{}", hook::snippet(shell, hook::self_path().as_deref()));
             return Ok(ExitCode::SUCCESS);
         }
         Command::Install => return install::install(),

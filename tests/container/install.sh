@@ -1,10 +1,14 @@
 #!/bin/sh
 # Follows the README from nothing to a working banner and back, as a new
-# unprivileged user in a clean Debian container: put the binary on PATH,
-# first run, `tazaa install`, an interactive login shell on a pseudo-terminal
-# (as over ssh) that must show the banner when something is pending and print
-# nothing extra when nothing is, then `tazaa uninstall`, which must leave
-# ~/.bashrc as it was. The README's commands are quoted in the comments below;
+# unprivileged user in a clean Debian container, with the stock /etc/skel
+# startup files: the binary in ~/.local/bin, first run, `tazaa install`, an
+# interactive login shell on a pseudo-terminal (as over ssh) that must show
+# the banner when something is pending and print nothing extra when nothing
+# is, then `tazaa uninstall`, which must leave ~/.bashrc as it was. Debian's
+# ~/.profile reads ~/.bashrc before it puts ~/.local/bin on PATH, so the
+# login shell also proves that the hook runs the binary by its full path;
+# moving the binary away must leave that shell silent, and `tazaa doctor`
+# must say why. The README's commands are quoted in the comments below;
 # keep the two in step. The container has no systemd, so this also covers
 # install and uninstall without a user manager. Needs no network.
 #
@@ -42,11 +46,9 @@ units=/home/tester/.config/systemd/user
 # README, Install:
 #   install -Dm755 target/release/tazaa ~/.local/bin/tazaa
 as_user "install -Dm755 /tmp/tazaa ~/.local/bin/tazaa"
-# README, Put it on PATH (~/.local/bin on Debian and Ubuntu): add to ~/.bashrc
-#   export PATH="$HOME/.local/bin:$PATH"
-as_user "cat >> ~/.bashrc" <<"EOF"
-export PATH="$HOME/.local/bin:$PATH"
-EOF
+# README, Put it on PATH: on Debian the stock ~/.profile adds ~/.local/bin at
+# login once it exists. ~/.bashrc stays as /etc/skel made it.
+cmp /etc/skel/.bashrc "$rc" || fail "~/.bashrc is not the stock one"
 cp "$rc" /tmp/bashrc.orig
 before=$(session)
 started "$before"
@@ -74,10 +76,13 @@ echo "$out" | grep -q "Added the shell hook to $rc" || fail "expected the hook t
 [ -f "$units/tazaa-refresh.service" ] || fail "no service unit"
 [ -f "$units/tazaa-refresh.timer" ] || fail "no timer unit"
 grep -q "^ExecStart=\"/home/tester/.local/bin/tazaa\" refresh$" "$units/tazaa-refresh.service" || fail "service does not run the binary on PATH"
+# The hook runs the binary by its full path (q is a single quote).
+q=$(printf "\047")
+exe=/home/tester/.local/bin/tazaa
 cat > /tmp/block <<EOF
 
 # >>> tazaa: show pending updates at shell start (added by \`tazaa install\`) >>>
-eval "\$(tazaa init bash 2>/dev/null)"
+if [ -x $q$exe$q ]; then eval "\$($q$exe$q init bash 2>/dev/null)"; fi
 # <<< tazaa <<<
 EOF
 cat /tmp/bashrc.orig /tmp/block | cmp - "$rc" || fail "~/.bashrc is not the original plus the hook block"
@@ -98,6 +103,17 @@ echo "$out"
 started "$out"
 echo "$out" | grep -q "Updates pending (run .tazaa. for details):" || fail "no banner when an update is pending"
 echo "$out" | grep -q "demo.*1 update, .*1 critical: widget" || fail "the banner does not name the pending update"
+
+# The binary moved away: the shell starts as if tazaa were not installed,
+# without a word, and doctor (run from the new place) says why.
+as_user "mkdir -p ~/elsewhere && mv $exe ~/elsewhere/tazaa"
+[ "$(session)" = "$before" ] || fail "a shell whose hook binary is gone printed something"
+out=$(as_user "~/elsewhere/tazaa doctor" 2>&1) || true
+echo "$out"
+echo "$out" | grep -q "runs $exe (missing)" || fail "doctor does not show the missing hook binary"
+echo "$out" | grep -q "warn   the shell hook runs $exe, which is not there any more" || fail "doctor does not warn about the missing hook binary"
+as_user "mv ~/elsewhere/tazaa $exe"
+echo "$(session)" | grep -q "Updates pending" || fail "no banner once the binary is back"
 
 # Back to nothing pending: silent again.
 as_user "cat > $plugins/demo.sh" <<EOF

@@ -143,7 +143,12 @@ fn install_adds_timer_and_hook_once_and_uninstall_removes_them() {
     );
     let rc = home.read("home/.bashrc");
     assert!(rc.starts_with(original), "{rc}");
-    assert_eq!(rc.matches("tazaa init bash").count(), 1, "{rc}");
+    // The hook runs the binary by its full path, as invoked.
+    let hook = format!(
+        r#"if [ -x '{exe}' ]; then eval "$('{exe}' init bash 2>/dev/null)"; fi"#,
+        exe = exe().display()
+    );
+    assert_eq!(rc.matches(&hook).count(), 1, "{rc}");
 
     // Again: nothing duplicated.
     let out = home.tazaa(&["install"]);
@@ -189,7 +194,7 @@ fn install_without_systemctl_still_adds_the_hook_and_says_so() {
     assert!(stderr(&out).contains("systemctl is not on PATH"), "{out:?}");
     assert!(stderr(&out).contains("still start a refresh"), "{out:?}");
     assert!(stdout(&out).contains("Added the shell hook"), "{out:?}");
-    assert!(home.read("home/.bashrc").contains("tazaa init bash"));
+    assert!(home.read("home/.bashrc").contains("' init bash"));
 }
 
 #[test]
@@ -243,13 +248,54 @@ fn install_warns_when_tazaa_is_not_on_path() {
 }
 
 #[test]
+fn install_replaces_an_old_hook_and_runs_the_binary_as_found_on_path() {
+    let home = Home::new("install-old-hook");
+    let old = "export A=1\n\n\
+        # >>> tazaa: show pending updates at shell start (added by `tazaa install`) >>>\n\
+        eval \"$(tazaa init bash 2>/dev/null)\"\n\
+        # <<< tazaa <<<\n";
+    fs::write(home.path("home/.bashrc"), old).unwrap();
+    // Typed as `tazaa install`: found on PATH, where it is a symlink.
+    let out = home.command("tazaa", &["install"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("Updated the shell hook"), "{out:?}");
+    let link = home.path("bin/tazaa");
+    let rc = home.read("home/.bashrc");
+    // The hook keeps the link, so re-pointing it needs no new install...
+    assert_eq!(
+        rc,
+        format!(
+            "export A=1\n\n\
+             # >>> tazaa: show pending updates at shell start (added by `tazaa install`) >>>\n\
+             if [ -x '{link}' ]; then eval \"$('{link}' init bash 2>/dev/null)\"; fi\n\
+             # <<< tazaa <<<\n",
+            link = link.display()
+        )
+    );
+    // ...while the service, which the banner matches against its own
+    // resolved path, has the file it leads to.
+    let service = home.read("config/systemd/user/tazaa-refresh.service");
+    assert!(
+        service.contains(&format!("ExecStart=\"{}\" refresh", exe().display())),
+        "{service}"
+    );
+    assert!(
+        stdout(&out).contains(&link.display().to_string()),
+        "{out:?}"
+    );
+
+    assert!(home.tazaa(&["uninstall"]).status.success());
+    assert_eq!(home.read("home/.bashrc"), "export A=1\n");
+}
+
+#[test]
 fn install_follows_a_symlinked_bashrc() {
     let home = Home::new("install-symlink");
     fs::write(home.path("dotfiles-bashrc"), "export A=1\n").unwrap();
     std::os::unix::fs::symlink(home.path("dotfiles-bashrc"), home.path("home/.bashrc")).unwrap();
     assert!(home.tazaa(&["install"]).status.success());
     assert!(home.path("home/.bashrc").is_symlink());
-    assert!(home.read("dotfiles-bashrc").contains("tazaa init bash"));
+    assert!(home.read("dotfiles-bashrc").contains("' init bash"));
     assert!(home.tazaa(&["uninstall"]).status.success());
     assert_eq!(home.read("dotfiles-bashrc"), "export A=1\n");
 }

@@ -10,8 +10,13 @@
 //! falls back to spawning the refresh itself. Running `install` again from
 //! the new location rewrites the units.
 //!
-//! The hook is one `eval` line between marker comments, so re-running
-//! `install` updates it in place and `uninstall` removes exactly those lines.
+//! The hook is one line between marker comments, so re-running `install`
+//! updates it in place and `uninstall` removes exactly those lines. It too
+//! runs the binary by its absolute path (see [`crate::hook::self_path`] for
+//! which one), since a login shell on Debian and Ubuntu reads `~/.bashrc`
+//! before `~/.local/bin` is on PATH, and checks first that the file is
+//! there, so a moved or deleted binary leaves shells silent. Blocks written
+//! by older versions, which ran `tazaa` by name, are replaced the same way.
 
 use std::fs;
 use std::io::Write as _;
@@ -34,7 +39,46 @@ pub const SOURCE_FAILED: u8 = 3;
 const BEGIN: &str =
     "# >>> tazaa: show pending updates at shell start (added by `tazaa install`) >>>";
 const END: &str = "# <<< tazaa <<<";
-const HOOK: &str = r#"eval "$(tazaa init bash 2>/dev/null)""#;
+/// The line older versions put in the block: `tazaa` by name.
+const OLD_HOOK: &str = r#"eval "$(tazaa init bash 2>/dev/null)""#;
+
+/// The block's line for the binary at `exe`.
+pub fn hook_line(exe: &str) -> String {
+    let exe = crate::hook::quote(exe);
+    format!(r#"if [ -x {exe} ]; then eval "$({exe} init bash 2>/dev/null)"; fi"#)
+}
+
+/// What the hook block in an rc file runs.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HookRuns {
+    /// The binary at this path, as [`hook_line`] writes it.
+    Binary(PathBuf),
+    /// `tazaa` by name: the block an older version wrote.
+    ByName,
+    /// Something else: the block was edited by hand.
+    Other,
+}
+
+/// What the hook block in `text` runs, or `None` without a (whole) block.
+pub fn hook_runs(text: &str) -> Option<HookRuns> {
+    let (start, end) = find_block(text).ok()??;
+    let lines: Vec<&str> = text.lines().collect();
+    let inner = &lines[start + 1..end];
+    if inner.iter().any(|l| l.trim() == OLD_HOOK) {
+        return Some(HookRuns::ByName);
+    }
+    let binary = inner.iter().find_map(|line| {
+        let rest = line.trim().strip_prefix("if [ -x ")?;
+        let (exe, _) = crate::hook::unquote(rest)?;
+        (hook_line(&exe) == line.trim()).then(|| PathBuf::from(exe))
+    });
+    Some(binary.map_or(HookRuns::Other, HookRuns::Binary))
+}
+
+/// Whether `path` is a file that can be run.
+pub fn is_executable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
 
 /// `$XDG_CONFIG_HOME/systemd/user`, falling back to `~/.config/systemd/user`:
 /// where systemd looks for a user's own units.
@@ -169,9 +213,10 @@ pub enum HookChange {
     Manual,
 }
 
-/// The rc file text with the hook block added or brought up to date.
-pub fn add_hook(text: &str) -> Result<(String, HookChange)> {
-    let block = format!("{BEGIN}\n{HOOK}\n{END}\n");
+/// The rc file text with the hook block, holding the line `hook`, added or
+/// brought up to date.
+pub fn add_hook(text: &str, hook: &str) -> Result<(String, HookChange)> {
+    let block = format!("{BEGIN}\n{hook}\n{END}\n");
     if let Some((start, end)) = find_block(text)? {
         let lines: Vec<&str> = text.split_inclusive('\n').collect();
         let current: String = lines[start..=end].concat();
@@ -339,12 +384,19 @@ impl Steps {
 pub fn install() -> Result<ExitCode> {
     let exe = std::env::current_exe().context("finding this binary")?;
     let exe = fs::canonicalize(&exe).unwrap_or(exe);
-    if exe.to_string_lossy().contains('\n') {
-        bail!(
-            "cannot install from a path with a newline in it: {}",
-            exe.display()
-        );
+    // The hook keeps a symlink to this binary as it is, so that upgrading
+    // what the link points at needs no new `install`.
+    let hook_exe = crate::hook::self_path().unwrap_or_else(|| exe.clone());
+    for path in [&exe, &hook_exe] {
+        match path.to_str() {
+            Some(text) if !text.contains('\n') => {}
+            _ => bail!(
+                "cannot install from a path with a newline in it, or that is not UTF-8: {}",
+                path.display()
+            ),
+        }
     }
+    let hook_text = hook_exe.to_str().unwrap_or_default();
     let dir = unit_dir()?;
     let rc = rc_file()?;
     let env = kept_env();
@@ -377,11 +429,6 @@ pub fn install() -> Result<ExitCode> {
             );
         }
     }
-    println!(
-        "The service runs this binary by its full path: {}\n\
-         If you move or delete it, the timer skips its runs; run `tazaa install` again from the new place.",
-        exe.display()
-    );
 
     let hook = (|| -> Result<HookChange> {
         let text = match fs::read_to_string(&rc) {
@@ -389,7 +436,8 @@ pub fn install() -> Result<ExitCode> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(err) => return Err(err).with_context(|| format!("reading {}", rc.display())),
         };
-        let (new, change) = add_hook(&text).with_context(|| format!("in {}", rc.display()))?;
+        let (new, change) = add_hook(&text, &hook_line(hook_text))
+            .with_context(|| format!("in {}", rc.display()))?;
         if new != text {
             write_atomic(&rc, &new, 0o644)?;
         }
@@ -407,16 +455,30 @@ pub fn install() -> Result<ExitCode> {
         Err(err) => steps.run("", Err(err)),
     }
 
+    if hook_exe == exe {
+        println!(
+            "The timer and the shell hook run this binary by its full path: {}",
+            exe.display()
+        );
+    } else {
+        println!(
+            "The shell hook runs this binary by its full path, {}, and the timer runs {}, where that leads.",
+            hook_exe.display(),
+            exe.display()
+        );
+    }
+    println!(
+        "If you move or delete it, both skip their runs quietly; run `tazaa install` again from the new place."
+    );
     match crate::source::find_program("tazaa") {
         None => println!(
-            "Note: `tazaa` is not on your PATH, so the hook stays silent until it is \
-             (it runs `tazaa` by name). Link {} into a directory on PATH, e.g. ~/.local/bin.",
+            "Note: `tazaa` is not on your PATH. The banner works anyway; to type `tazaa`, \
+             put {} in a directory on PATH, e.g. ~/.local/bin.",
             exe.display()
         ),
         Some(found) if fs::canonicalize(&found).unwrap_or(found.clone()) != exe => println!(
-            "Note: `tazaa` on your PATH is {}, not {}; the hook runs that one.",
-            found.display(),
-            exe.display()
+            "Note: `tazaa` on your PATH is {}, a different binary; typing `tazaa` runs that one.",
+            found.display()
         ),
         Some(_) => {}
     }
@@ -502,13 +564,17 @@ pub fn uninstall() -> Result<ExitCode> {
 mod tests {
     use super::*;
 
+    const EXE: &str = "/home/u/.local/bin/tazaa";
+
     #[test]
     fn hook_round_trips() {
+        let hook = hook_line(EXE);
         for original in ["", "alias ll='ls -l'\n", "export A=1"] {
-            let (added, change) = add_hook(original).unwrap();
+            let (added, change) = add_hook(original, &hook).unwrap();
             assert_eq!(change, HookChange::Added);
-            assert!(added.contains(HOOK), "{added}");
-            let (again, change) = add_hook(&added).unwrap();
+            assert!(added.contains(&hook), "{added}");
+            assert_eq!(hook_runs(&added), Some(HookRuns::Binary(EXE.into())));
+            let (again, change) = add_hook(&added, &hook).unwrap();
             assert_eq!(change, HookChange::Unchanged);
             assert_eq!(again, added);
             let removed = remove_hook(&added).unwrap().unwrap();
@@ -518,26 +584,58 @@ mod tests {
                 format!("{original}\n")
             };
             assert_eq!(removed, expected);
+            assert_eq!(hook_runs(&removed), None);
         }
     }
 
     #[test]
+    fn hook_line_quotes_the_path() {
+        let exe = "/opt/my tools/it's/$x/tazaa";
+        let line = hook_line(exe);
+        assert_eq!(
+            line,
+            r#"if [ -x '/opt/my tools/it'\''s/$x/tazaa' ]; then eval "$('/opt/my tools/it'\''s/$x/tazaa' init bash 2>/dev/null)"; fi"#
+        );
+        let text = format!("{BEGIN}\n{line}\n{END}\n");
+        assert_eq!(hook_runs(&text), Some(HookRuns::Binary(exe.into())));
+    }
+
+    #[test]
     fn hook_block_is_updated_in_place() {
+        let hook = hook_line(EXE);
         let text = format!("a\n{BEGIN}\nold line\n{END}\nb\n");
-        let (new, change) = add_hook(&text).unwrap();
+        assert_eq!(hook_runs(&text), Some(HookRuns::Other));
+        let (new, change) = add_hook(&text, &hook).unwrap();
         assert_eq!(change, HookChange::Updated);
-        assert_eq!(new, format!("a\n{BEGIN}\n{HOOK}\n{END}\nb\n"));
+        assert_eq!(new, format!("a\n{BEGIN}\n{hook}\n{END}\nb\n"));
         assert_eq!(remove_hook(&new).unwrap().unwrap(), "a\nb\n");
     }
 
     #[test]
+    fn an_old_by_name_block_is_recognised_and_replaced() {
+        let old = format!("export A=1\n\n{BEGIN}\n{OLD_HOOK}\n{END}\n");
+        assert_eq!(hook_runs(&old), Some(HookRuns::ByName));
+        assert_eq!(remove_hook(&old).unwrap().unwrap(), "export A=1\n");
+        let (new, change) = add_hook(&old, &hook_line(EXE)).unwrap();
+        assert_eq!(change, HookChange::Updated);
+        assert_eq!(hook_runs(&new), Some(HookRuns::Binary(EXE.into())));
+        assert!(!new.contains(OLD_HOOK), "{new}");
+        assert_eq!(remove_hook(&new).unwrap().unwrap(), "export A=1\n");
+    }
+
+    #[test]
     fn a_hand_written_hook_is_left_alone() {
+        let hook = hook_line(EXE);
         let text = "eval \"$(tazaa init bash)\"\n";
-        assert_eq!(add_hook(text).unwrap().1, HookChange::Manual);
+        assert_eq!(add_hook(text, &hook).unwrap().1, HookChange::Manual);
+        assert_eq!(hook_runs(text), None);
         // A commented-out one does not count.
-        assert_eq!(add_hook("# tazaa banner\n").unwrap().1, HookChange::Added);
         assert_eq!(
-            add_hook("alias up='tazaa banner'\n").unwrap().1,
+            add_hook("# tazaa banner\n", &hook).unwrap().1,
+            HookChange::Added
+        );
+        assert_eq!(
+            add_hook("alias up='tazaa banner'\n", &hook).unwrap().1,
             HookChange::Added
         );
         assert_eq!(remove_hook(text).unwrap(), None);
@@ -545,8 +643,10 @@ mod tests {
 
     #[test]
     fn a_broken_block_is_refused() {
-        assert!(add_hook(&format!("{BEGIN}\n{HOOK}\n")).is_err());
-        assert!(remove_hook(&format!("{HOOK}\n{END}\n")).is_err());
+        let hook = hook_line(EXE);
+        assert!(add_hook(&format!("{BEGIN}\n{hook}\n"), &hook).is_err());
+        assert!(remove_hook(&format!("{hook}\n{END}\n")).is_err());
+        assert_eq!(hook_runs(&format!("{BEGIN}\n{hook}\n")), None);
     }
 
     #[test]

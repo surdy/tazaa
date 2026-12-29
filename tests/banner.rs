@@ -153,7 +153,7 @@ fn banner_does_not_hang_on_a_fifo_in_the_cache() {
 fn hook_survives_a_failing_binary_under_set_e() {
     let shell = Shell::new("hook-failing");
     let rc = shell.rc().display().to_string();
-    let hook = text(&shell.sandbox.tazaa(&["init", "bash"]));
+    let hook = shell.init();
     fs::write(&rc, format!("set -e\n{hook}echo survived\n")).unwrap();
     shell.sandbox.remove("tazaa");
     shell.sandbox.fake("tazaa", "echo oops >&2; exit 2");
@@ -190,7 +190,12 @@ fn init_prints_a_bash_hook() {
     let out = sandbox.tazaa(&["init", "bash"]);
     assert!(out.status.success());
     let text = stdout(&out);
-    assert!(text.contains("tazaa banner"), "{text}");
+    // By its full path, which a login shell finds before PATH is set up.
+    let exe = std::fs::canonicalize(env!("CARGO_BIN_EXE_tazaa")).unwrap();
+    assert!(
+        text.contains(&format!("'{}' banner", exe.display())),
+        "{text}"
+    );
     let check = Command::new(bash())
         .args(["-n", "-c", &text])
         .status()
@@ -219,6 +224,24 @@ impl Shell {
         )
         .unwrap();
         Self { sandbox }
+    }
+
+    /// `tazaa init bash`, run as `<sandbox>/bin/tazaa`, the symlink on PATH.
+    fn init(&self) -> String {
+        let link = self.sandbox.root.join("bin/tazaa");
+        let out = self
+            .command(&link, &["init", "bash"], &[])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let hook = text(&out);
+        // The link as it was run, not the file it leads to, so that
+        // re-pointing the link upgrades what the hook runs.
+        assert!(
+            hook.contains(&format!("'{}' banner", link.display())),
+            "{hook}"
+        );
+        hook
     }
 
     fn rc(&self) -> PathBuf {
@@ -332,8 +355,8 @@ fn hook_is_silent_in_non_interactive_shells() {
 fn hook_is_harmless_without_the_binary() {
     let shell = Shell::new("hook-missing");
     let rc = shell.rc().display().to_string();
-    // Keep the rc file's hook, but take tazaa off PATH.
-    let hook = text(&shell.sandbox.tazaa(&["init", "bash"]));
+    // Keep the rc file's hook, but delete the binary it runs.
+    let hook = shell.init();
     fs::write(&rc, hook).unwrap();
     shell.sandbox.remove("tazaa");
 
