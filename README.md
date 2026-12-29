@@ -246,7 +246,9 @@ Notes:
   "reboot needed".
 - `dnf` takes "reboot needed" from dnf's own `needs-restarting` check. On
   dnf4 that comes from `dnf-plugins-core`; without it, upgrades are still
-  reported but a pending reboot is not.
+  reported, and `tazaa status` and `tazaa doctor` say the reboot state is
+  unknown (the banner stays quiet about it). A failing check is noted the
+  same way.
 - `apt` never runs `apt update`, which needs root. If the lists were never
   fetched or are older than `stale_after`, `tazaa status` says so. See
   [apt: refreshing the package lists](#apt-refreshing-the-package-lists).

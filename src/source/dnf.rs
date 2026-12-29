@@ -32,8 +32,8 @@ pub struct Dnf {
 const KERNEL_PACKAGES: [&str; 2] = ["kernel", "kernel-core"];
 
 /// `needs-restarting` exits 1 when a reboot is required and 0 when not; 1
-/// is also dnf4's exit code for an unknown command (plugin not installed),
-/// so the output decides, not the code alone.
+/// is also dnf4's exit code for an unknown command (plugin not installed)
+/// and for errors, so the output decides, not the code alone.
 const NEEDS_RESTARTING_OK: [i32; 2] = [0, 1];
 
 /// `dnf check-upgrade` exits 100 when upgrades are pending and 0 when not.
@@ -89,49 +89,91 @@ impl Source for Dnf {
         };
         let installed = installed_versions(&upgrades)?;
         let mut report = report(&upgrades, &advisories, &installed);
-        if let Some(packages) = reboot_pending(generation) {
-            report.reboot_required = true;
-            if !packages.is_empty() {
-                report
-                    .notes
-                    .push(format!("updated since boot: {}", packages.join(", ")));
+        match reboot_check(generation) {
+            RebootCheck::Clear => {}
+            RebootCheck::Pending(packages) => {
+                report.reboot_required = true;
+                if !packages.is_empty() {
+                    report
+                        .notes
+                        .push(format!("updated since boot: {}", packages.join(", ")));
+                }
             }
+            RebootCheck::Unavailable => report.notes.push(NO_PLUGIN_NOTE.into()),
+            RebootCheck::Failed(reason) => report.notes.push(format!(
+                "reboot state unknown: needs-restarting failed: {reason}"
+            )),
         }
         Ok(report)
     }
 }
 
-/// Ask dnf whether core packages (kernel, glibc, systemd, ...) were updated
-/// since boot, and which. dnf4 needs `-r` (from dnf-plugins-core); dnf5 has
-/// the command built in, where plain `needs-restarting` is the reboot hint
-/// and `-r` is a no-op only some releases accept. `None` when no reboot is
-/// pending or the check is unavailable or failed: a missing plugin must not
-/// fail the source or claim a reboot.
-fn reboot_pending(generation: Generation) -> Option<Vec<String>> {
+/// Said when dnf4 has no `needs-restarting`. The `; run \`...\`` form makes
+/// `tazaa doctor` list it with the command as its fix.
+const NO_PLUGIN_NOTE: &str = "reboot state unknown: needs-restarting is not installed; \
+     run `sudo dnf install dnf-plugins-core` to check for a pending reboot";
+
+/// What `needs-restarting` said about a pending reboot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RebootCheck {
+    /// Nothing updated since boot.
+    Clear,
+    /// Core packages (kernel, glibc, systemd, ...) were updated since boot;
+    /// their names, when listed.
+    Pending(Vec<String>),
+    /// dnf4 without dnf-plugins-core: there is no such command.
+    Unavailable,
+    /// The check ran and failed; the reason, in one line.
+    Failed(String),
+}
+
+/// Ask dnf whether core packages were updated since boot. dnf4 needs `-r`
+/// (from dnf-plugins-core); dnf5 has the command built in, where plain
+/// `needs-restarting` is the reboot hint and `-r` is a no-op only some
+/// releases accept. A missing plugin or a failed check never fails the
+/// source or claims a reboot; it only adds a note.
+fn reboot_check(generation: Generation) -> RebootCheck {
     let (program, args): (&str, &[&str]) = match generation {
         Generation::Dnf5 => ("dnf5", &["needs-restarting"]),
         Generation::Dnf4 => ("dnf", &["needs-restarting", "-r"]),
     };
-    let finished = run_allowing(program, args, &NEEDS_RESTARTING_OK).ok()?;
-    parse_needs_restarting(finished.code, &finished.stdout)
+    match run_allowing(program, args, &NEEDS_RESTARTING_OK) {
+        Ok(finished) => parse_needs_restarting(finished.code, &finished.stdout, &finished.stderr),
+        Err(err) => RebootCheck::Failed(format!("{err:#}")),
+    }
 }
 
-/// The reboot hint of `needs-restarting` (identical text on dnf4 and dnf5):
-/// exit 1 with "Reboot is required", listing the updated core packages as
-/// `  * name` lines. Anything else (exit 0, or exit 1 with "No such command")
-/// is no reboot.
-fn parse_needs_restarting(code: i32, stdout: &str) -> Option<Vec<String>> {
-    if code != 1 || !stdout.contains("Reboot is required") {
-        return None;
+/// Read `needs-restarting` (identical text on dnf4 and dnf5). Exit 0 is no
+/// reboot. Exit 1 is three different things: "Reboot is required" on
+/// stdout, listing the updated core packages as `  * name` lines; dnf4's
+/// "No such command: needs-restarting" on stderr when the plugin is not
+/// installed; or any other error (an unreadable rpm database, an unwritable
+/// home for dnf5), whose last stderr line is the most specific (dnf5 prints
+/// repository progress there first).
+fn parse_needs_restarting(code: i32, stdout: &str, stderr: &str) -> RebootCheck {
+    if code == 0 {
+        return RebootCheck::Clear;
     }
-    Some(
-        stdout
-            .lines()
-            .filter_map(|line| line.trim_start().strip_prefix("* "))
-            .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty())
-            .collect(),
-    )
+    if stdout.contains("Reboot is required") {
+        return RebootCheck::Pending(
+            stdout
+                .lines()
+                .filter_map(|line| line.trim_start().strip_prefix("* "))
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect(),
+        );
+    }
+    if stderr.contains("No such command: needs-restarting") {
+        return RebootCheck::Unavailable;
+    }
+    let reason = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("no output");
+    RebootCheck::Failed(format!("exit {code}: {reason}"))
 }
 
 /// Prefer dnf5's JSON; fall back to its text output on releases whose
@@ -860,15 +902,41 @@ mod tests {
         let clean = include_str!("../../tests/fixtures/dnf-needs-restarting-clean.txt");
         let reboot = include_str!("../../tests/fixtures/dnf-needs-restarting-reboot.txt");
         let missing = include_str!("../../tests/fixtures/dnf4-needs-restarting-missing.txt");
-        assert_eq!(parse_needs_restarting(0, clean), None);
+        let failed = include_str!("../../tests/fixtures/dnf4-needs-restarting-failed.txt");
+        assert_eq!(parse_needs_restarting(0, clean, ""), RebootCheck::Clear);
         assert_eq!(
-            parse_needs_restarting(1, reboot),
-            Some(vec!["glibc".to_string()])
+            parse_needs_restarting(1, reboot, ""),
+            RebootCheck::Pending(vec!["glibc".to_string()])
         );
-        // dnf4 without dnf-plugins-core also exits 1.
-        assert_eq!(parse_needs_restarting(1, missing), None);
-        assert_eq!(parse_needs_restarting(1, ""), None);
-        assert_eq!(parse_needs_restarting(0, reboot), None);
+        // Exit 0 is authoritative, whatever the text.
+        assert_eq!(parse_needs_restarting(0, reboot, ""), RebootCheck::Clear);
+        // dnf4 without dnf-plugins-core also exits 1, with its error on stderr.
+        assert_eq!(
+            parse_needs_restarting(1, "", missing),
+            RebootCheck::Unavailable
+        );
+        // So does a real failure: the last line is the specific one.
+        assert_eq!(
+            parse_needs_restarting(1, "", failed),
+            RebootCheck::Failed("exit 1: Error: Error: rpmdb open failed".into())
+        );
+        assert_eq!(
+            parse_needs_restarting(1, "", ""),
+            RebootCheck::Failed("exit 1: no output".into())
+        );
+    }
+
+    #[test]
+    fn the_missing_plugin_note_names_its_fix() {
+        let (problem, rest) = NO_PLUGIN_NOTE.split_once("; run `").unwrap();
+        assert_eq!(
+            problem,
+            "reboot state unknown: needs-restarting is not installed"
+        );
+        assert!(
+            rest.starts_with("sudo dnf install dnf-plugins-core`"),
+            "{rest}"
+        );
     }
 
     #[test]

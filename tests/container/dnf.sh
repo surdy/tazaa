@@ -63,7 +63,8 @@ fi
 useradd -m tester
 if ! command -v dnf5 >/dev/null; then
     # Without dnf-plugins-core dnf4 has no needs-restarting: tazaa must still
-    # report upgrades and claim no reboot. The plugin is installed after.
+    # report upgrades, claim no reboot, and say the reboot state is unknown.
+    # The plugin is installed after.
     status=0
     dnf needs-restarting -r || status=$?
     [ "$status" -eq 0 ] || echo "no-plugin" >&3
@@ -107,6 +108,13 @@ for image in "${images[@]}"; do
         check "refresh succeeded without needs-restarting" '[ "$refresh_status" -eq 0 ]'
         check "upgrades still listed" 'grep -qE "^dnf: [0-9]+ updates?" <<<"$status"'
         check "no reboot claimed" '! grep -q "^dnf: .*reboot needed" <<<"$status"'
+        check "note says the reboot state is unknown" 'grep -q "^  note: reboot state unknown: needs-restarting is not installed; run \`sudo dnf install dnf-plugins-core\`" <<<"$status"'
+        banner=$(as_tester tazaa banner)
+        check "banner does not mention the note" '! grep -qi "unknown\|needs-restarting" <<<"$banner"'
+        doctor=$(as_tester tazaa doctor || true)
+        check "doctor names the fix" 'grep -q "fix: sudo dnf install dnf-plugins-core" <<<"$doctor"'
+    elif [[ $image == *rockylinux* ]]; then
+        check "Rocky Linux 9 image starts without dnf-plugins-core" false
     fi
 
     # Everything set up so far was installed "before boot".
@@ -121,6 +129,7 @@ for image in "${images[@]}"; do
     check "versions shown as current -> available" 'grep -qE "^(  |! )[^ ]+ +[^ ]+ -> [^ ]+" <<<"$status"'
     check "apply hint" 'grep -q "apply: sudo dnf upgrade" <<<"$status"'
     check "no reboot needed before anything is installed" '! grep -q "^dnf: .*reboot needed" <<<"$status"'
+    check "reboot state known" '! grep -q "reboot state unknown" <<<"$status"'
     if grep -q '^kernel$' <<<"$facts"; then
         check "pending kernel says it reboots to apply" 'grep -qE "^(  |! )kernel-core .*reboots to apply" <<<"$status"'
     else

@@ -14,27 +14,40 @@ fn fake_rpm(sandbox: &Sandbox) {
     );
 }
 
-/// What `needs-restarting` answers: a captured fixture and its exit code
-/// (the same text on dnf4 and dnf5).
-const NO_REBOOT: (&str, i32) = ("dnf-needs-restarting-clean.txt", 0);
-const REBOOT: (&str, i32) = ("dnf-needs-restarting-reboot.txt", 1);
-/// dnf4 without dnf-plugins-core.
-const NO_PLUGIN: (&str, i32) = ("dnf4-needs-restarting-missing.txt", 1);
+/// What `needs-restarting` answers: a captured fixture, the stream it is
+/// printed on and the exit code (the same text on dnf4 and dnf5).
+type Restarting = (&'static str, &'static str, i32);
+const NO_REBOOT: Restarting = ("dnf-needs-restarting-clean.txt", "", 0);
+const REBOOT: Restarting = ("dnf-needs-restarting-reboot.txt", "", 1);
+/// dnf4 without dnf-plugins-core, as Rocky Linux 9 prints it.
+const NO_PLUGIN: Restarting = ("dnf4-needs-restarting-missing.txt", ">&2", 1);
+/// dnf4 with the plugin, failing on an unreadable rpm database.
+const FAILED: Restarting = ("dnf4-needs-restarting-failed.txt", ">&2", 1);
 
 /// dnf4: check-upgrade exits 100 with updates, progress goes to stderr.
 /// `needs-restarting` only answers when called with `-r`.
-fn fake_dnf4(sandbox: &Sandbox, (restarting, code): (&str, i32)) {
+fn fake_dnf4(sandbox: &Sandbox, restarting: Restarting) {
+    fake_dnf4_with(sandbox, &fixture("dnf4-check-upgrade.txt"), 100, restarting);
+}
+
+/// [`fake_dnf4`] with another `check-upgrade` answer: the file it prints
+/// and its exit code.
+fn fake_dnf4_with(
+    sandbox: &Sandbox,
+    upgrades: &str,
+    upgrades_code: i32,
+    (restarting, stream, code): Restarting,
+) {
     sandbox.fake(
         "dnf",
         &format!(
             r#"case "$1" in
-  check-upgrade) /bin/cat "{stderr}" >&2; /bin/cat "{upgrades}"; exit 100 ;;
+  check-upgrade) /bin/cat "{stderr}" >&2; /bin/cat "{upgrades}"; exit {upgrades_code} ;;
   updateinfo) /bin/cat "{info}" ;;
-  needs-restarting) [ "$2" = -r ] || exit 3; /bin/cat "{restarting}"; exit {code} ;;
+  needs-restarting) [ "$2" = -r ] || exit 3; /bin/cat "{restarting}" {stream}; exit {code} ;;
   *) exit 1 ;;
 esac"#,
             stderr = fixture("dnf4-check-upgrade-stderr.txt"),
-            upgrades = fixture("dnf4-check-upgrade.txt"),
             info = fixture("dnf4-updateinfo-list.txt"),
             restarting = fixture(restarting),
         ),
@@ -93,10 +106,64 @@ fn dnf4_installed_updates_waiting_for_reboot() {
 }
 
 #[test]
-fn dnf4_without_needs_restarting_still_reports() {
+fn dnf4_without_needs_restarting_says_reboot_state_is_unknown() {
     let sandbox = Sandbox::new("dnf4-no-plugin");
     force_dnf(&sandbox);
     fake_dnf4(&sandbox, NO_PLUGIN);
+
+    let refresh = sandbox.tazaa(&["refresh"]);
+    assert!(refresh.status.success(), "{refresh:?}");
+    let text = stdout(&sandbox.tazaa(&["status"]));
+    // Upgrades are still reported, no reboot is claimed, and the gap is said.
+    assert!(
+        text.contains("dnf: 34 updates, 19 critical (checked just now)"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "  note: reboot state unknown: needs-restarting is not installed; \
+             run `sudo dnf install dnf-plugins-core` to check for a pending reboot\n"
+        ),
+        "{text}"
+    );
+
+    // doctor lists it with its fix.
+    let doctor = stdout(&sandbox.tazaa(&["doctor"]));
+    assert!(
+        doctor.contains("dnf: reboot state unknown: needs-restarting is not installed"),
+        "{doctor}"
+    );
+    assert!(
+        doctor.contains("fix: sudo dnf install dnf-plugins-core"),
+        "{doctor}"
+    );
+}
+
+#[test]
+fn a_note_alone_keeps_the_banner_silent() {
+    let sandbox = Sandbox::new("dnf4-no-plugin-clean");
+    force_dnf(&sandbox);
+    fake_dnf4_with(&sandbox, "/dev/null", 0, NO_PLUGIN);
+
+    assert!(sandbox.tazaa(&["refresh"]).status.success());
+    let text = stdout(&sandbox.tazaa(&["status"]));
+    assert!(
+        text.starts_with("dnf: up to date (checked just now)\n  note: reboot state unknown"),
+        "{text}"
+    );
+    let banner = sandbox.tazaa(&["banner"]);
+    assert!(banner.status.success(), "{banner:?}");
+    assert!(
+        banner.stdout.is_empty() && banner.stderr.is_empty(),
+        "{banner:?}"
+    );
+}
+
+#[test]
+fn dnf4_failing_needs_restarting_says_why() {
+    let sandbox = Sandbox::new("dnf4-restarting-failed");
+    force_dnf(&sandbox);
+    fake_dnf4(&sandbox, FAILED);
 
     let refresh = sandbox.tazaa(&["refresh"]);
     assert!(refresh.status.success(), "{refresh:?}");
@@ -105,7 +172,13 @@ fn dnf4_without_needs_restarting_still_reports() {
         text.contains("dnf: 34 updates, 19 critical (checked just now)"),
         "{text}"
     );
-    assert!(!text.contains("note:"), "{text}");
+    assert!(
+        text.contains(
+            "  note: reboot state unknown: needs-restarting failed: \
+             exit 1: Error: Error: rpmdb open failed\n"
+        ),
+        "{text}"
+    );
 }
 
 #[test]
@@ -166,11 +239,17 @@ esac"#,
     let refresh = sandbox.tazaa(&["refresh"]);
     assert!(refresh.status.success(), "{refresh:?}");
     let text = stdout(&sandbox.tazaa(&["status"]));
-    // A failing needs-restarting neither fails the source nor claims a reboot.
+    // A failing needs-restarting neither fails the source nor claims a
+    // reboot, but says the reboot state is unknown.
     assert!(
         text.contains("dnf: 20 updates, 3 critical (checked just now)"),
         "{text}"
     );
+    assert!(
+        text.contains("  note: reboot state unknown: needs-restarting failed: "),
+        "{text}"
+    );
+    assert!(text.contains("something went wrong"), "{text}");
     assert!(text.contains("important FEDORA-2026-679c43d99e"), "{text}");
 }
 
