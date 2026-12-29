@@ -175,10 +175,21 @@ fn dnf4_failing_needs_restarting_says_why() {
     assert!(
         text.contains(
             "  note: reboot state unknown: needs-restarting failed: \
-             exit 1: Error: Error: rpmdb open failed\n"
+             exit 1: Error: Error: rpmdb open failed; run `dnf needs-restarting -r` to see why\n"
         ),
         "{text}"
     );
+
+    // doctor lists it too.
+    let doctor = stdout(&sandbox.tazaa(&["doctor"]));
+    assert!(
+        doctor.contains(
+            "dnf: reboot state unknown: needs-restarting failed: \
+             exit 1: Error: Error: rpmdb open failed"
+        ),
+        "{doctor}"
+    );
+    assert!(doctor.contains("fix: dnf needs-restarting -r"), "{doctor}");
 }
 
 #[test]

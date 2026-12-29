@@ -100,9 +100,15 @@ impl Source for Dnf {
                 }
             }
             RebootCheck::Unavailable => report.notes.push(NO_PLUGIN_NOTE.into()),
-            RebootCheck::Failed(reason) => report.notes.push(format!(
-                "reboot state unknown: needs-restarting failed: {reason}"
-            )),
+            // In the `; run \`...\`` form, so `tazaa doctor` lists it too.
+            RebootCheck::Failed(reason) => {
+                let (program, args) = restarting_command(generation);
+                report.notes.push(format!(
+                    "reboot state unknown: needs-restarting failed: {reason}; \
+                     run `{program} {}` to see why",
+                    args.join(" ")
+                ));
+            }
         }
         Ok(report)
     }
@@ -133,13 +139,18 @@ enum RebootCheck {
 /// releases accept. A missing plugin or a failed check never fails the
 /// source or claims a reboot; it only adds a note.
 fn reboot_check(generation: Generation) -> RebootCheck {
-    let (program, args): (&str, &[&str]) = match generation {
-        Generation::Dnf5 => ("dnf5", &["needs-restarting"]),
-        Generation::Dnf4 => ("dnf", &["needs-restarting", "-r"]),
-    };
+    let (program, args) = restarting_command(generation);
     match run_allowing(program, args, &NEEDS_RESTARTING_OK) {
         Ok(finished) => parse_needs_restarting(finished.code, &finished.stdout, &finished.stderr),
         Err(err) => RebootCheck::Failed(format!("{err:#}")),
+    }
+}
+
+/// The reboot check's program and arguments.
+fn restarting_command(generation: Generation) -> (&'static str, &'static [&'static str]) {
+    match generation {
+        Generation::Dnf5 => ("dnf5", &["needs-restarting"]),
+        Generation::Dnf4 => ("dnf", &["needs-restarting", "-r"]),
     }
 }
 
