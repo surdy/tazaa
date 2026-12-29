@@ -13,6 +13,7 @@ use crate::report::Report;
 
 pub mod brew;
 pub mod flatpak;
+pub mod fwupd;
 pub mod image;
 pub(crate) mod process;
 
@@ -41,6 +42,7 @@ pub fn all(config: &Config) -> Result<Vec<Box<dyn Source>>> {
         configured::<flatpak::Flatpak>(config)?,
         configured::<brew::Brew>(config)?,
         configured::<image::Image>(config)?,
+        configured::<fwupd::Fwupd>(config)?,
     ])
 }
 
@@ -76,6 +78,24 @@ pub(crate) fn run(program: &str, args: &[&str]) -> Result<String> {
 
 /// [`run`], with extra environment variables set for the child.
 pub(crate) fn run_with_env(program: &str, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
+    execute(program, args, env, &[]).map(|finished| finished.stdout)
+}
+
+/// What a command printed, and the exit code it finished with.
+pub(crate) struct Finished {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Like [`run`], but also accept the given non-zero exit codes and leave them
+/// for the caller to interpret, for tools that use exit codes to say
+/// "nothing to do".
+pub(crate) fn run_allowing(program: &str, args: &[&str], ok: &[i32]) -> Result<Finished> {
+    execute(program, args, &[], ok)
+}
+
+fn execute(program: &str, args: &[&str], env: &[(&str, &str)], ok: &[i32]) -> Result<Finished> {
     let shown = format!("{program} {}", args.join(" "));
     let mut command = Command::new(program);
     command
@@ -83,10 +103,17 @@ pub(crate) fn run_with_env(program: &str, args: &[&str], env: &[(&str, &str)]) -
         .env("LC_ALL", "C")
         .envs(env.iter().copied());
     let output = process::capture(command, &shown)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let reason = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-        bail!("`{shown}` failed ({}): {}", output.status, reason.trim());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let code = match output.status.code() {
+        Some(code) if output.status.success() || ok.contains(&code) => code,
+        _ => {
+            let reason = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            bail!("`{shown}` failed ({}): {}", output.status, reason.trim());
+        }
+    };
+    Ok(Finished {
+        code,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr,
+    })
 }

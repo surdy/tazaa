@@ -1,0 +1,313 @@
+{
+  "Devices": [
+    {
+      "Name": "System Firmware",
+      "DeviceId": "deviceid-placeholder-1",
+      "Guid": [
+        "00000000-0000-0000-0000-000000000001"
+      ],
+      "Summary": "UEFI System Resource Table device (updated via NVRAM)",
+      "Plugin": "uefi_capsule",
+      "Protocols": [
+        "org.uefi.capsule"
+      ],
+      "Flags": [
+        "internal",
+        "updatable",
+        "require-ac",
+        "supported",
+        "needs-reboot",
+        "can-verify",
+        "usable-during-update"
+      ],
+      "Checksums": [
+        "checksum-placeholder"
+      ],
+      "Vendor": "Example Vendor",
+      "VendorIds": [
+        "DMI:Example Vendor"
+      ],
+      "Version": "1.33.1",
+      "VersionLowest": "1.33.1",
+      "VersionFormat": "triplet",
+      "Icons": [
+        "computer"
+      ],
+      "Created": 1798000000,
+      "UpdateState": 2,
+      "Releases": [
+        {
+          "AppstreamId": "com.example.system.firmware",
+          "ReleaseId": "101",
+          "RemoteId": "lvfs",
+          "Name": "Example Laptop",
+          "Summary": "Firmware for the Example Laptop",
+          "Description": "<p>This stable release fixes security issues.</p>",
+          "Version": "1.36.0",
+          "Filename": "example-1-1.cab",
+          "Protocol": "org.uefi.capsule",
+          "Categories": [
+            "X-System"
+          ],
+          "Checksum": [
+            "checksum-placeholder"
+          ],
+          "License": "LicenseRef-proprietary",
+          "Size": 29329636,
+          "Created": 1748947606,
+          "Locations": [
+            "https://fwupd.org/downloads/example-1-1.cab"
+          ],
+          "Homepage": "https://example.com/",
+          "Urgency": "low",
+          "Vendor": "Example Vendor",
+          "Flags": [
+            "trusted-metadata",
+            "is-upgrade"
+          ]
+        },
+        {
+          "AppstreamId": "com.example.system.firmware",
+          "ReleaseId": "102",
+          "RemoteId": "lvfs",
+          "Name": "Example Laptop",
+          "Summary": "Firmware for the Example Laptop",
+          "Description": "<p>This stable release fixes security issues.</p>",
+          "Version": "1.35.0",
+          "Filename": "example-1-2.cab",
+          "Protocol": "org.uefi.capsule",
+          "Categories": [
+            "X-System"
+          ],
+          "Checksum": [
+            "checksum-placeholder"
+          ],
+          "License": "LicenseRef-proprietary",
+          "Size": 29327796,
+          "Created": 1743140793,
+          "Locations": [
+            "https://fwupd.org/downloads/example-1-2.cab"
+          ],
+          "Homepage": "https://example.com/",
+          "Urgency": "low",
+          "Vendor": "Example Vendor",
+          "Flags": [
+            "trusted-metadata",
+            "is-upgrade"
+          ]
+        },
+        {
+          "AppstreamId": "com.example.system.firmware",
+          "ReleaseId": "103",
+          "RemoteId": "lvfs",
+          "Name": "Example Laptop",
+          "Summary": "Firmware for the Example Laptop",
+          "Description": "<p>This stable release fixes security issues.</p>",
+          "Version": "1.34.0",
+          "Filename": "example-1-3.cab",
+          "Protocol": "org.uefi.capsule",
+          "Categories": [
+            "X-System"
+          ],
+          "Checksum": [
+            "checksum-placeholder"
+          ],
+          "License": "LicenseRef-proprietary",
+          "Size": 29323150,
+          "Created": 1738895947,
+          "Locations": [
+            "https://fwupd.org/downloads/example-1-3.cab"
+          ],
+          "Homepage": "https://example.com/",
+          "Urgency": "low",
+          "Vendor": "Example Vendor",
+          "Flags": [
+            "trusted-metadata",
+            "is-upgrade"
+          ]
+        }
+      ]
+    },
+    {
+      "Name": "UEFI CA",
+      "DeviceId": "deviceid-placeholder-2",
+      "ParentDeviceId": "parentdeviceid-placeholder-2",
+      "CompositeId": "compositeid-placeholder-2",
+      "InstanceIds": [
+        "EXAMPLE\\INSTANCE_2"
+      ],
+      "Guid": [
+        "00000000-0000-0000-0000-000000000002"
+      ],
+      "Plugin": "uefi_db",
+      "Protocols": [
+        "org.uefi.dbx2"
+      ],
+      "Flags": [
+        "internal",
+        "updatable",
+        "supported",
+        "needs-reboot",
+        "signed-payload",
+        "can-emulation-tag"
+      ],
+      "Vendor": "Microsoft",
+      "VendorIds": [
+        "UEFI:Microsoft"
+      ],
+      "Version": "2011",
+      "VersionFormat": "number",
+      "Icons": [
+        "application-certificate"
+      ],
+      "Created": 1798000000,
+      "Releases": [
+        {
+          "AppstreamId": "com.microsoft.db-uefi-3p.firmware",
+          "ReleaseId": "201",
+          "RemoteId": "lvfs",
+          "Name": "Secure Boot Signature Database",
+          "Summary": "UEFI Secure Boot Signature Database",
+          "Description": "<p>This updates the 3rd Party UEFI Signature Database (the &quot;db&quot;) to the latest release from Microsoft. It also adds the latest OptionROM UEFI Signature Database update.</p>",
+          "Version": "2023",
+          "Filename": "example-2-1.cab",
+          "Protocol": "org.uefi.dbx2",
+          "Categories": [
+            "X-Configuration",
+            "X-System"
+          ],
+          "Checksum": [
+            "checksum-placeholder"
+          ],
+          "License": "LicenseRef-proprietary",
+          "Size": 10023,
+          "Created": 1745884800,
+          "Locations": [
+            "https://fwupd.org/downloads/example-2-1.cab"
+          ],
+          "Homepage": "https://fwupd.github.io/libfwupdplugin/uefi-db.html",
+          "Urgency": "high",
+          "Vendor": "Linux Foundation",
+          "Flags": [
+            "trusted-metadata",
+            "is-upgrade"
+          ]
+        }
+      ]
+    },
+    {
+      "Name": "UEFI dbx",
+      "DeviceId": "deviceid-placeholder-3",
+      "ParentDeviceId": "parentdeviceid-placeholder-3",
+      "CompositeId": "compositeid-placeholder-3",
+      "InstanceIds": [
+        "EXAMPLE\\INSTANCE_3"
+      ],
+      "Guid": [
+        "00000000-0000-0000-0000-000000000003"
+      ],
+      "Summary": "UEFI revocation database",
+      "Plugin": "uefi_dbx",
+      "Protocols": [
+        "org.uefi.dbx2"
+      ],
+      "Flags": [
+        "internal",
+        "updatable",
+        "supported",
+        "needs-reboot",
+        "usable-during-update",
+        "only-version-upgrade",
+        "signed-payload",
+        "can-emulation-tag"
+      ],
+      "Checksums": [
+        "checksum-placeholder"
+      ],
+      "Vendor": "Microsoft",
+      "VendorIds": [
+        "UEFI:Microsoft"
+      ],
+      "Version": "20230501",
+      "VersionLowest": "20230501",
+      "VersionFormat": "number",
+      "Icons": [
+        "application-certificate"
+      ],
+      "Created": 1798000000,
+      "Releases": [
+        {
+          "AppstreamId": "com.microsoft.dbx.x64.firmware",
+          "ReleaseId": "301",
+          "RemoteId": "lvfs",
+          "Name": "Secure Boot dbx",
+          "Summary": "UEFI Secure Boot Forbidden Signature Database",
+          "Description": "<p>This updates the list of forbidden signatures (the &quot;dbx&quot;) to the latest release from Microsoft.</p><p>Some insecure versions of BiosFlashShell and Dtbios by DT Research Inc were added, due to a security vulnerability that allowed an attacker to bypass UEFI Secure Boot.</p>",
+          "Version": "20250507",
+          "Filename": "example-3-1.cab",
+          "Protocol": "org.uefi.dbx2",
+          "Categories": [
+            "X-Configuration",
+            "X-System"
+          ],
+          "Issues": [
+            "806555",
+            "CVE-2025-3052"
+          ],
+          "Checksum": [
+            "checksum-placeholder"
+          ],
+          "License": "LicenseRef-proprietary",
+          "Size": 24005,
+          "Created": 1737072000,
+          "Locations": [
+            "https://fwupd.org/downloads/example-3-1.cab"
+          ],
+          "Homepage": "https://uefi.org/revocationlistfile",
+          "Urgency": "high",
+          "Vendor": "Linux Foundation",
+          "Flags": [
+            "trusted-metadata",
+            "is-upgrade",
+            "trusted-report"
+          ]
+        },
+        {
+          "AppstreamId": "com.microsoft.dbx.x64.firmware",
+          "ReleaseId": "302",
+          "RemoteId": "lvfs",
+          "Name": "Secure Boot dbx",
+          "Summary": "UEFI Secure Boot Forbidden Signature Database",
+          "Description": "<p>This updates the list of forbidden signatures (the &quot;dbx&quot;) to the latest release from Microsoft.</p><p>An insecure version of Howyar's SysReturn software was added, due to a security vulnerability that allowed an attacker to bypass UEFI Secure Boot.</p>",
+          "Version": "20241101",
+          "Filename": "example-3-2.cab",
+          "Protocol": "org.uefi.dbx2",
+          "Categories": [
+            "X-Configuration",
+            "X-System"
+          ],
+          "Issues": [
+            "529659",
+            "CVE-2024-7344"
+          ],
+          "Checksum": [
+            "checksum-placeholder"
+          ],
+          "License": "LicenseRef-proprietary",
+          "Size": 15125,
+          "Created": 1737072000,
+          "Locations": [
+            "https://fwupd.org/downloads/example-3-2.cab"
+          ],
+          "Homepage": "https://uefi.org/revocationlistfile",
+          "Urgency": "high",
+          "Vendor": "Linux Foundation",
+          "Flags": [
+            "trusted-metadata",
+            "is-upgrade"
+          ]
+        }
+      ]
+    }
+  ]
+}

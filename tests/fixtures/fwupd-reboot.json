@@ -1,0 +1,32 @@
+{
+  "Devices": [
+    {
+      "Name": "NVMe Drive",
+      "DeviceId": "deviceid-placeholder-1",
+      "Guid": [
+        "00000000-0000-0000-0000-000000000001"
+      ],
+      "Plugin": "nvme",
+      "Flags": [
+        "internal",
+        "updatable",
+        "supported",
+        "require-ac",
+        "needs-reboot"
+      ],
+      "Vendor": "Example Vendor",
+      "Version": "21113012",
+      "Releases": [
+        {
+          "AppstreamId": "com.example.nvme.firmware",
+          "Version": "21113013",
+          "Urgency": "medium",
+          "Flags": [
+            "trusted-metadata",
+            "is-upgrade"
+          ]
+        }
+      ]
+    }
+  ]
+}

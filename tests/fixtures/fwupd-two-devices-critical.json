@@ -1,0 +1,78 @@
+{
+  "Devices": [
+    {
+      "Name": "USB Hub",
+      "DeviceId": "deviceid-placeholder-1",
+      "Guid": [
+        "00000000-0000-0000-0000-000000000001"
+      ],
+      "Plugin": "vli",
+      "Flags": [
+        "updatable",
+        "supported",
+        "can-verify"
+      ],
+      "Vendor": "Example Vendor",
+      "Version": "75.63",
+      "Releases": [
+        {
+          "AppstreamId": "com.example.hub.firmware",
+          "Version": "75.70",
+          "Urgency": "medium",
+          "Flags": [
+            "trusted-metadata",
+            "is-upgrade"
+          ]
+        }
+      ]
+    },
+    {
+      "Name": "Thunderbolt Dock",
+      "DeviceId": "deviceid-placeholder-2",
+      "Guid": [
+        "00000000-0000-0000-0000-000000000002"
+      ],
+      "Plugin": "thunderbolt",
+      "Flags": [
+        "updatable",
+        "supported",
+        "dual-image"
+      ],
+      "Vendor": "Example Vendor",
+      "Version": "58.00",
+      "Releases": [
+        {
+          "AppstreamId": "com.example.dock.firmware",
+          "Version": "60.00",
+          "Urgency": "critical",
+          "Flags": [
+            "trusted-metadata",
+            "is-upgrade"
+          ]
+        },
+        {
+          "AppstreamId": "com.example.dock.firmware",
+          "Version": "59.00",
+          "Urgency": "low",
+          "Flags": [
+            "trusted-metadata",
+            "is-upgrade"
+          ]
+        }
+      ]
+    },
+    {
+      "Name": "Keyboard",
+      "DeviceId": "deviceid-placeholder-3",
+      "Guid": [
+        "00000000-0000-0000-0000-000000000003"
+      ],
+      "Flags": [
+        "updatable",
+        "supported"
+      ],
+      "Vendor": "Example Vendor",
+      "Version": "1.2"
+    }
+  ]
+}
