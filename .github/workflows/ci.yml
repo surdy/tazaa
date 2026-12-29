@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Read-only token: CI only builds and tests, it never writes to the repo.
+permissions:
+  contents: read
+
+# A newer push to the same branch or PR makes the older run pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, lint, build, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # The runner image ships rustup; this just makes sure stable is
+      # current and has the components the checks need.
+      - name: Install stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt
+        run: cargo fmt --check
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: cargo build
+        run: cargo build
+      - name: cargo test
+        run: cargo test
+
+  containers:
+    name: Container source checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install stable toolchain with musl target
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      # Each script under tests/container/ checks one distro source inside
+      # real distro containers. Run them all, then fail if any failed, so one
+      # broken distro does not hide the results of the others.
+      - name: Run container checks
+        env:
+          CONTAINER_ENGINE: docker
+        run: |
+          shopt -s nullglob
+          scripts=(tests/container/*.sh)
+          if [ ${#scripts[@]} -eq 0 ]; then
+            echo "No container checks in tests/container; nothing to run."
+            exit 0
+          fi
+          failed=()
+          for script in "${scripts[@]}"; do
+            echo "::group::$script"
+            if bash "$script"; then
+              echo "PASS: $script"
+            else
+              echo "::error file=$script::container check failed: $script"
+              failed+=("$script")
+            fi
+            echo "::endgroup::"
+          done
+          if [ ${#failed[@]} -ne 0 ]; then
+            echo "Failed container checks: ${failed[*]}"
+            exit 1
+          fi
+          echo "All ${#scripts[@]} container checks passed."
