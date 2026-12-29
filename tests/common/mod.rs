@@ -49,6 +49,7 @@ impl Sandbox {
             .env("PATH", self.root.join("bin"))
             .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("HOME", self.root.join("home"))
             .output()
             .unwrap()
     }

@@ -28,6 +28,11 @@ impl Cache {
         Self { dir: dir.into() }
     }
 
+    /// Where the entries live.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     fn path_for(&self, source: &str) -> PathBuf {
         self.dir.join(format!("{source}.json"))
     }

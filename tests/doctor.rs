@@ -1,0 +1,267 @@
+//! End-to-end runs of `tazaa doctor` against fake programs, hand-written
+//! cache files and a sandboxed home directory.
+
+mod common;
+
+use std::fs;
+
+use common::{Sandbox, stdout};
+
+fn write_cache(sandbox: &Sandbox, source: &str, json: &str) {
+    let path = sandbox.cache_file(source);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, json).unwrap();
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn ok_entry(source: &str, ago: u64, report: &str) -> String {
+    format!(
+        r#"{{"source": "{source}", "checked_at": {}, "duration_ms": 2500, "status": "ok", "report": {report}}}"#,
+        now() - ago
+    )
+}
+
+fn error_entry(source: &str, message: &str) -> String {
+    format!(
+        r#"{{"source": "{source}", "checked_at": {}, "duration_ms": 40, "status": "error", "message": "{message}"}}"#,
+        now() - 120
+    )
+}
+
+/// The line for one source in the Sources section.
+fn line<'a>(text: &'a str, source: &str) -> &'a str {
+    text.lines()
+        .find(|l| l.trim_start().starts_with(&format!("{source} ")))
+        .unwrap_or_else(|| panic!("no line for {source} in:\n{text}"))
+}
+
+/// Install the timer, service and hook as `tazaa install` would.
+fn install(sandbox: &Sandbox) {
+    let units = sandbox.root.join("config/systemd/user");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(units.join("tazaa-refresh.timer"), "[Timer]\n").unwrap();
+    fs::write(units.join("tazaa-refresh.service"), "[Service]\n").unwrap();
+    let home = sandbox.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(
+        home.join(".bashrc"),
+        "# tazaa: show pending updates\neval \"$(tazaa init bash)\"\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn every_source_state_is_shown() {
+    let sandbox = Sandbox::new("doctor-states");
+    sandbox.fake("flatpak", "exit 0");
+    sandbox.fake("brew", "exit 0");
+    sandbox.config(
+        "[sources.brew]\nenabled = false\n\n[sources.fwupd]\nenabled = true\ninterval = \"1d\"\n",
+    );
+    write_cache(
+        &sandbox,
+        "flatpak",
+        &ok_entry("flatpak", 2 * 3600, r#"{"items": []}"#),
+    );
+
+    let out = sandbox.tazaa(&["doctor"]);
+    let text = stdout(&out);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        line(&text, "flatpak").contains("active")
+            && line(&text, "flatpak")
+                .contains("checked 2h ago, took 2.5s, next due in 4h (every 6h)"),
+        "{text}"
+    );
+    assert!(line(&text, "brew").contains("disabled"), "{text}");
+    assert!(line(&text, "fwupd").contains("forced on"), "{text}");
+    assert!(
+        line(&text, "fwupd").contains("never checked (every 1d)"),
+        "{text}"
+    );
+    assert!(line(&text, "apt").contains("not applicable"), "{text}");
+    assert!(line(&text, "image").contains("not applicable"), "{text}");
+    // The config overrides are explained.
+    assert!(
+        text.contains("brew: disabled in the config, but detected on this machine"),
+        "{text}"
+    );
+    assert!(
+        text.contains("fwupd: `enabled = true` in the config, but its tool was not found"),
+        "{text}"
+    );
+    assert!(text.contains("(valid)"), "{text}");
+    assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+    assert!(!text.contains('\x1b'), "no colour off a terminal");
+}
+
+#[test]
+fn failed_check_gives_its_error_and_a_non_zero_exit() {
+    let sandbox = Sandbox::new("doctor-error");
+    sandbox.fake("flatpak", "exit 0");
+    write_cache(&sandbox, "flatpak", &error_entry("flatpak", "no network"));
+
+    let out = sandbox.tazaa(&["doctor"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(text.contains("last error: no network"), "{text}");
+    assert!(
+        text.contains("error  flatpak: last check failed: no network"),
+        "{text}"
+    );
+    assert!(text.contains("fix: tazaa refresh --force"), "{text}");
+
+    // A failure recorded for a source that is now disabled is not an error.
+    sandbox.config("[sources.flatpak]\nenabled = false\n");
+    let out = sandbox.tazaa(&["doctor"]);
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn broken_config_is_reported_not_fatal() {
+    let sandbox = Sandbox::new("doctor-bad-config");
+    sandbox.fake("flatpak", "exit 0");
+    for (config, expected) in [
+        ("[sources.flatpak\n", "line 1"),
+        ("[sources.flatpack]\n", "flatpack"),
+        ("[sources.brew]\nupdate_frist = true\n", "update_frist"),
+    ] {
+        sandbox.config(config);
+        let out = sandbox.tazaa(&["doctor"]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{config}: {out:?}");
+        assert!(text.contains("(invalid)"), "{config}: {text}");
+        assert!(
+            text.contains("error  invalid config:") && text.contains(expected),
+            "{config}: {text}"
+        );
+        // The sources are still listed.
+        assert!(line(&text, "flatpak").contains("active"), "{text}");
+    }
+}
+
+#[test]
+fn missing_timer_and_hook_are_warnings_with_the_fix() {
+    let sandbox = Sandbox::new("doctor-not-installed");
+    let out = sandbox.tazaa(&["doctor"]);
+    let text = stdout(&out);
+    assert!(out.status.success(), "{out:?}");
+    assert!(text.contains("timer   not installed"), "{text}");
+    assert!(text.contains("hook    not installed"), "{text}");
+    assert!(
+        text.contains("warn   background timer not installed"),
+        "{text}"
+    );
+    assert!(text.contains("warn   shell hook not installed"), "{text}");
+    assert!(text.contains("fix: tazaa install"), "{text}");
+}
+
+#[test]
+fn installed_timer_and_hook_are_detected() {
+    let sandbox = Sandbox::new("doctor-installed");
+    install(&sandbox);
+    // Only the timer's own queries are answered.
+    sandbox.fake(
+        "systemctl",
+        r#"case "$*" in
+  "--user is-enabled tazaa-refresh.timer") echo enabled ;;
+  "--user is-active tazaa-refresh.timer") echo active ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac"#,
+    );
+    let text = stdout(&sandbox.tazaa(&["doctor"]));
+    assert!(text.contains("timer   enabled, active"), "{text}");
+    assert!(text.contains("hook    installed in"), "{text}");
+    assert!(text.contains(".bashrc"), "{text}");
+    assert!(!text.contains("tazaa install"), "{text}");
+
+    // Installed but switched off.
+    sandbox.fake(
+        "systemctl",
+        r#"case "$2" in is-enabled) echo disabled; exit 1 ;; *) echo inactive; exit 3 ;; esac"#,
+    );
+    let text = stdout(&sandbox.tazaa(&["doctor"]));
+    assert!(text.contains("timer   disabled, inactive"), "{text}");
+    assert!(
+        text.contains("fix: systemctl --user enable --now tazaa-refresh.timer"),
+        "{text}"
+    );
+
+    // No user manager to ask (a container, or ssh without lingering).
+    sandbox.fake(
+        "systemctl",
+        "echo 'Failed to connect to bus: No medium found' >&2; exit 1",
+    );
+    let out = sandbox.tazaa(&["doctor"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("(systemd not reachable)"),
+        "{}",
+        stdout(&out)
+    );
+
+    // A commented-out hook line does not count.
+    fs::write(
+        sandbox.root.join("home/.bashrc"),
+        "# eval \"$(tazaa init bash)\"\n",
+    )
+    .unwrap();
+    assert!(stdout(&sandbox.tazaa(&["doctor"])).contains("hook    not installed"));
+}
+
+#[test]
+fn stale_apt_lists_and_overdue_sources_come_with_fixes() {
+    let sandbox = Sandbox::new("doctor-apt");
+    sandbox.fake("apt-get", "exit 1");
+    sandbox.fake("flatpak", "exit 0");
+    write_cache(
+        &sandbox,
+        "apt",
+        &ok_entry(
+            "apt",
+            60,
+            r#"{"items": [], "notes": ["package lists are 9 days old; run `sudo apt update` to refresh them"]}"#,
+        ),
+    );
+    write_cache(
+        &sandbox,
+        "flatpak",
+        &ok_entry("flatpak", 3 * 86_400, r#"{"items": []}"#),
+    );
+    let out = sandbox.tazaa(&["doctor"]);
+    let text = stdout(&out);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        text.contains("warn   apt: package lists are 9 days old\n         fix: sudo apt update"),
+        "{text}"
+    );
+    assert!(
+        text.contains("flatpak: last checked 3d ago, but due every 6h"),
+        "{text}"
+    );
+    assert!(line(&text, "flatpak").contains("due now"), "{text}");
+}
+
+#[test]
+fn doctor_runs_no_checks_and_writes_nothing() {
+    let sandbox = Sandbox::new("doctor-read-only");
+    let log = sandbox.root.join("calls");
+    sandbox.fake(
+        "flatpak",
+        &format!(r#"echo "$*" >> "{}"; exit 0"#, log.display()),
+    );
+    let out = sandbox.tazaa(&["doctor"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("never checked"));
+    assert!(!log.exists(), "doctor ran flatpak");
+    assert!(
+        !sandbox.root.join("cache").exists(),
+        "doctor wrote the cache"
+    );
+}

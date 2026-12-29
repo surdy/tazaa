@@ -1,6 +1,7 @@
 mod banner;
 mod cache;
 mod config;
+mod doctor;
 mod hook;
 mod refresh;
 mod report;
@@ -46,6 +47,8 @@ enum Command {
         #[arg(value_enum)]
         shell: hook::Shell,
     },
+    /// Explain what tazaa sees: each source's state, the config, the timer and the hook
+    Doctor,
 }
 
 fn main() -> ExitCode {
@@ -75,6 +78,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let cache = Cache::default_location()?;
     match command {
         Command::Refresh { force } => refresh(&cache, force),
+        Command::Doctor => Ok(doctor::run(&cache)),
         Command::Status { refresh: live } => {
             let config = load_config()?;
             if live {
