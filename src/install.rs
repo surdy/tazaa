@@ -430,14 +430,20 @@ pub fn uninstall() -> Result<ExitCode> {
     let service = dir.join(SERVICE);
     let timer = dir.join(TIMER);
     let had_units = service.exists() || timer.exists();
+    // Without systemctl there is no user manager that could have loaded
+    // the units (a container, say), so there is nothing to stop.
+    let systemd = crate::source::find_program("systemctl").is_some();
+    if had_units && !systemd {
+        println!("systemctl is not on PATH, so there is no timer to stop");
+    }
 
-    if timer.exists() {
+    if systemd && timer.exists() {
         steps.run(
             &format!("Disabled and stopped {TIMER}"),
             systemctl(&["disable", "--now", TIMER]),
         );
     }
-    if service.exists() {
+    if systemd && service.exists() {
         // A refresh it started may still be running.
         steps.run(&format!("Stopped {SERVICE}"), systemctl(&["stop", SERVICE]));
     }
@@ -452,8 +458,10 @@ pub fn uninstall() -> Result<ExitCode> {
         }
     }
     if had_units {
-        // Not worth failing over: the units are gone either way.
-        let _ = systemctl(&["daemon-reload"]);
+        if systemd {
+            // Not worth failing over: the units are gone either way.
+            let _ = systemctl(&["daemon-reload"]);
+        }
     } else {
         println!("No tazaa units in {}", dir.display());
     }

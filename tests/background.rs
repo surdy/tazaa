@@ -193,6 +193,30 @@ fn install_without_systemctl_still_adds_the_hook_and_says_so() {
 }
 
 #[test]
+fn uninstall_without_systemctl_removes_everything_and_succeeds() {
+    let home = Home::new("uninstall-nosystemd");
+    fs::write(home.path("home/.bashrc"), "export A=1\n").unwrap();
+    assert!(home.tazaa(&["install"]).status.success());
+    home.sandbox.remove("systemctl");
+    let out = home.tazaa(&["uninstall"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stderr(&out).is_empty(), "{out:?}");
+    assert!(stdout(&out).contains("no timer to stop"), "{out:?}");
+    assert!(stdout(&out).contains("Removed the shell hook"), "{out:?}");
+    assert!(
+        !home
+            .path("config/systemd/user/tazaa-refresh.service")
+            .exists()
+    );
+    assert!(
+        !home
+            .path("config/systemd/user/tazaa-refresh.timer")
+            .exists()
+    );
+    assert_eq!(home.read("home/.bashrc"), "export A=1\n");
+}
+
+#[test]
 fn install_warns_when_tazaa_is_not_on_path() {
     let home = Home::new("install-nopath");
     home.sandbox.remove("tazaa");
