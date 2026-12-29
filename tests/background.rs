@@ -653,3 +653,34 @@ fn installed_service_is_preferred_over_systemd_run() {
     );
     assert_eq!(home.read("systemd-run.log"), "");
 }
+
+#[test]
+fn transient_service_gets_the_xdg_fallbacks_the_banner_uses() {
+    // The user manager may set XDG dirs the shell does not; the refresh
+    // must still write where this banner reads.
+    let home = Home::new("kick-transient-xdg");
+    home.slow_flatpak(0);
+    home.fake_systemd_run(0);
+    fs::write(home.path("run/bus"), "").unwrap();
+    let out = home
+        .command(env!("CARGO_BIN_EXE_tazaa"), &["banner"])
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert!(wait_for(Duration::from_secs(15), || home
+        .path("home/.cache/tazaa/.last-refresh")
+        .exists()));
+    let log = home.read("systemd-run.log");
+    let cache = format!(
+        "--setenv=XDG_CACHE_HOME={}",
+        home.path("home/.cache").display()
+    );
+    let config = format!(
+        "--setenv=XDG_CONFIG_HOME={}",
+        home.path("home/.config").display()
+    );
+    assert!(log.lines().any(|l| l == cache), "{log}");
+    assert!(log.lines().any(|l| l == config), "{log}");
+}

@@ -336,18 +336,28 @@ fn canonical(exe: &Path) -> PathBuf {
 /// What the transient service gets from the banner's environment. The user
 /// manager has its own, which need not match the shell's: PATH to find the
 /// same tools (brew, ...), and HOME and the XDG dirs so the refresh writes
-/// the cache the banner reads, with the config the user edits.
-const TRANSIENT_ENV: [&str; 4] = ["HOME", "PATH", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"];
-
-/// The [`TRANSIENT_ENV`] variables that are set, from this process.
+/// the cache the banner reads, with the config the user edits. An XDG dir
+/// the shell leaves unset is passed as its fallback under HOME, so one set
+/// in the manager's environment cannot send the refresh elsewhere.
 fn transient_env() -> Vec<(&'static str, OsString)> {
-    TRANSIENT_ENV
-        .iter()
-        .filter_map(|&key| {
-            let value = std::env::var_os(key).filter(|v| !v.is_empty())?;
-            Some((key, value))
-        })
-        .collect()
+    let var = |key| std::env::var_os(key).filter(|v| !v.is_empty());
+    let home = var("HOME");
+    let under_home = |rel: &str| home.as_ref().map(|h| Path::new(h).join(rel).into());
+    [
+        ("HOME", home.clone()),
+        ("PATH", var("PATH")),
+        (
+            "XDG_CACHE_HOME",
+            var("XDG_CACHE_HOME").or_else(|| under_home(".cache")),
+        ),
+        (
+            "XDG_CONFIG_HOME",
+            var("XDG_CONFIG_HOME").or_else(|| under_home(".config")),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some((key, value?)))
+    .collect()
 }
 
 /// The arguments for [`TRANSIENT_OR_REFRESH`]: this binary (the fallback),
