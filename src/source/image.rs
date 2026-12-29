@@ -117,17 +117,18 @@ fn parse(json: &str) -> Result<Report> {
 
     // The cached update may describe a newer image that has not been
     // downloaded yet; its advisories belong to the staged image only if it
-    // points at it.
-    let update = status.cached_update.as_ref().filter(|u| {
-        u.deployment.as_deref() == Some(staged.id.as_str())
-            || (u.checksum.is_some()
-                && u.checksum.as_deref()
-                    == staged
-                        .base_checksum
-                        .as_ref()
-                        .or(staged.checksum.as_ref())
-                        .map(String::as_str))
-    });
+    // points at it. The deployment id is authoritative when present: two
+    // staged deployments can share a base image yet differ in layering.
+    let update = status
+        .cached_update
+        .as_ref()
+        .filter(|u| match &u.deployment {
+            Some(id) => *id == staged.id,
+            None => {
+                let base = staged.base_checksum.as_ref().or(staged.checksum.as_ref());
+                u.checksum.is_some() && u.checksum.as_ref() == base
+            }
+        });
 
     let mut counts = [0usize; SEVERITIES.len()];
     let mut critical = false;
@@ -271,6 +272,34 @@ mod tests {
         assert!(report.reboot_required);
         assert_eq!(report.items[0].detail, None);
         assert_eq!(report.items[0].severity, Severity::Normal);
+    }
+
+    #[test]
+    fn cached_update_for_another_deployment_of_the_same_base_is_ignored() {
+        // Same base image (checksum still matches), but restaged with
+        // different layering, so the cached update names another deployment.
+        let mut json: serde_json::Value = serde_json::from_str(STAGED).unwrap();
+        json["cached-update"]["deployment"] = "default-0000.0".into();
+        assert_eq!(parse(&json.to_string()).unwrap().items[0].detail, None);
+    }
+
+    #[test]
+    fn cached_update_without_deployment_matches_by_base_checksum() {
+        let mut json: serde_json::Value = serde_json::from_str(STAGED).unwrap();
+        json["cached-update"]
+            .as_object_mut()
+            .unwrap()
+            .remove("deployment");
+        let report = parse(&json.to_string()).unwrap();
+        assert_eq!(
+            report.items[0].detail.as_deref(),
+            Some("security advisories: 2 low, 2 moderate")
+        );
+    }
+
+    #[test]
+    fn registered_as_a_source() {
+        assert!(super::super::all().iter().any(|s| s.id() == "image"));
     }
 
     #[test]
