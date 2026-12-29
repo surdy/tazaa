@@ -3,12 +3,16 @@
 //! against is refreshed by the distro's own timer, never by us.
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Source, find_program, run_allowing};
 use crate::report::{Item, Report, Severity};
 
-pub struct Fwupd;
+/// No options of its own; braced so it can be read from `[sources.fwupd]`.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fwupd {}
 
 /// `--json` turns off every interactive prompt (metadata age, unreported
 /// history, reboot); the `--no-*` flags say the same thing explicitly for
@@ -40,6 +44,11 @@ impl Source for Fwupd {
 
     fn detect(&self) -> bool {
         find_program("fwupdmgr").is_some()
+    }
+
+    /// Firmware releases are rare; once a day is plenty.
+    fn default_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(24 * 60 * 60)
     }
 
     fn check(&self) -> Result<Report> {
