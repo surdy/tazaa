@@ -217,6 +217,23 @@ fn uninstall_without_systemctl_removes_everything_and_succeeds() {
 }
 
 #[test]
+fn uninstall_without_systemctl_but_with_a_user_bus_fails() {
+    // The timer may still be running; succeeding would hide that.
+    let home = Home::new("uninstall-nosystemctl-bus");
+    assert!(home.tazaa(&["install"]).status.success());
+    fs::write(home.path("run/bus"), "").unwrap();
+    home.sandbox.remove("systemctl");
+    let out = home.tazaa(&["uninstall"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr(&out).contains("systemctl is not on PATH"), "{out:?}");
+    assert!(
+        !home
+            .path("config/systemd/user/tazaa-refresh.timer")
+            .exists()
+    );
+}
+
+#[test]
 fn install_warns_when_tazaa_is_not_on_path() {
     let home = Home::new("install-nopath");
     home.sandbox.remove("tazaa");

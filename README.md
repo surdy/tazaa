@@ -29,7 +29,10 @@ pending it prints nothing.
 
 - It only reports. It never installs, upgrades or downloads updates. For each
   source it prints the command that would apply the updates, for you to run.
-- It runs as your user and never needs root. Nothing is installed system-wide.
+- It runs as your user and never needs root. Nothing is installed
+  system-wide. The one exception is opt-in and Debian/Ubuntu only:
+  [`tazaa apt enable-refresh`](#apt-refreshing-the-package-lists) uses
+  `sudo` to turn on apt's own daily list refresh.
 - The banner never waits on a slow check. It only reads a cache. The checks
   run in the background and the next shell shows what they found.
 - It works on Linux only, for now.
@@ -96,7 +99,8 @@ install -Dm755 target/release/tazaa ~/.local/bin/tazaa
 The shell hook runs `tazaa` by name from `~/.bashrc`, so the directory must
 be on PATH by the time bash reaches the end of `~/.bashrc`:
 
-- `~/.cargo/bin`: rustup's installer adds it in `~/.bashrc`.
+- `~/.cargo/bin`: rustup's installer adds it in `~/.bashrc`. With your
+  distro's Rust, add `export PATH="$HOME/.cargo/bin:$PATH"` to `~/.bashrc`.
 - `~/.local/bin` on Fedora: the default `~/.bashrc` adds it.
 - `~/.local/bin` on Debian and Ubuntu: the default `~/.profile` adds it, but
   only after it has read `~/.bashrc`, so a login shell (an ssh session)
@@ -177,7 +181,8 @@ The config file is `~/.config/tazaa/config.toml`
 (`$XDG_CONFIG_HOME/tazaa/config.toml`). It is optional: without it every
 source runs when it is detected, with its default interval and timeout. Every
 key is optional. A typo in a source name or option is reported as an error by
-`tazaa status` and `tazaa refresh`; the banner then falls back to defaults.
+`tazaa status` and `tazaa refresh`. The banner never reports config errors: it
+uses what it can read, and the defaults if the file does not parse.
 
 ```toml
 # Every source takes enabled, interval and timeout.

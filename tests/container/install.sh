@@ -27,9 +27,14 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 useradd -m -s /bin/bash tester
 # A login shell for each step, as a new ssh session would be.
 as_user() { su - tester -c "$*"; }
-# An interactive login shell on a pseudo-terminal that exits straight away;
-# prints everything it wrote, without carriage returns.
-session() { printf "exit\n" | su - tester -c "script -qc \"bash -il\" /dev/null" | tr -d "\r"; }
+# An interactive login shell on a pseudo-terminal that runs one command and
+# exits; prints everything it wrote, without carriage returns. The command
+# prints "session-ok" on a line of its own (the terminal echoes the command
+# itself as "echo session-ok"), proving the shell got past its startup files.
+session() {
+  printf "echo session-ok; exit\n" | su - tester -c "script -qec \"bash -il\" /dev/null" | tr -d "\r"
+}
+started() { echo "$1" | grep -qx "session-ok" || fail "the shell did not finish starting: $1"; }
 plugins=/home/tester/.config/tazaa/providers.d
 rc=/home/tester/.bashrc
 units=/home/tester/.config/systemd/user
@@ -44,6 +49,7 @@ export PATH="$HOME/.local/bin:$PATH"
 EOF
 cp "$rc" /tmp/bashrc.orig
 before=$(session)
+started "$before"
 #   command -v tazaa   (in a new shell)
 [ "$(as_user "command -v tazaa")" = /home/tester/.local/bin/tazaa ] || fail "tazaa is not on PATH"
 
@@ -89,6 +95,7 @@ as_user "chmod +x $plugins/demo.sh"
 as_user "tazaa refresh" || fail "refresh with the plugin failed"
 out=$(session)
 echo "$out"
+started "$out"
 echo "$out" | grep -q "Updates pending (run .tazaa. for details):" || fail "no banner when an update is pending"
 echo "$out" | grep -q "demo.*1 update, .*1 critical: widget" || fail "the banner does not name the pending update"
 

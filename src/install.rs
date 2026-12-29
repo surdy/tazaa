@@ -430,11 +430,15 @@ pub fn uninstall() -> Result<ExitCode> {
     let service = dir.join(SERVICE);
     let timer = dir.join(TIMER);
     let had_units = service.exists() || timer.exists();
-    // Without systemctl there is no user manager that could have loaded
-    // the units (a container, say), so there is nothing to stop.
-    let systemd = crate::source::find_program("systemctl").is_some();
+    // Without systemctl and without a user bus there is no user manager
+    // that could have loaded the units (a container, say), so there is
+    // nothing to stop. With a bus, a missing systemctl is still an error:
+    // the timer may be running.
+    let bus =
+        std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists());
+    let systemd = bus || crate::source::find_program("systemctl").is_some();
     if had_units && !systemd {
-        println!("systemctl is not on PATH, so there is no timer to stop");
+        println!("No systemctl and no user bus, so there is no timer to stop");
     }
 
     if systemd && timer.exists() {
