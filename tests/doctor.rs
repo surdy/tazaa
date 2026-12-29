@@ -170,13 +170,13 @@ fn installed_timer_and_hook_are_detected() {
     sandbox.fake(
         "systemctl",
         r#"case "$*" in
-  "--user is-enabled tazaa-refresh.timer") echo enabled ;;
+  "--user is-enabled tazaa-refresh.timer") echo enabled-runtime ;;
   "--user is-active tazaa-refresh.timer") echo active ;;
   *) echo "unexpected: $*" >&2; exit 1 ;;
 esac"#,
     );
     let text = stdout(&sandbox.tazaa(&["doctor"]));
-    assert!(text.contains("timer   enabled, active"), "{text}");
+    assert!(text.contains("timer   enabled-runtime, active"), "{text}");
     assert!(text.contains("hook    installed in"), "{text}");
     assert!(text.contains(".bashrc"), "{text}");
     assert!(!text.contains("tazaa install"), "{text}");
@@ -206,13 +206,20 @@ esac"#,
         stdout(&out)
     );
 
-    // A commented-out hook line does not count.
-    fs::write(
-        sandbox.root.join("home/.bashrc"),
-        "# eval \"$(tazaa init bash)\"\n",
-    )
-    .unwrap();
-    assert!(stdout(&sandbox.tazaa(&["doctor"])).contains("hook    not installed"));
+    // Comments and passing mentions do not count; the pasted snippet does.
+    for (rc, installed) in [
+        ("# eval \"$(tazaa init bash)\"\n", false),
+        ("alias up='tazaa banner'  # tazaa init later\n", false),
+        ("      command tazaa banner 2>/dev/null || :\n", true),
+    ] {
+        fs::write(sandbox.root.join("home/.bashrc"), rc).unwrap();
+        let text = stdout(&sandbox.tazaa(&["doctor"]));
+        assert_eq!(
+            text.contains("hook    installed in"),
+            installed,
+            "{rc}: {text}"
+        );
+    }
 }
 
 #[test]
@@ -246,6 +253,22 @@ fn stale_apt_lists_and_overdue_sources_come_with_fixes() {
         "{text}"
     );
     assert!(line(&text, "flatpak").contains("due now"), "{text}");
+}
+
+#[test]
+fn cache_entries_without_a_source_are_listed() {
+    let sandbox = Sandbox::new("doctor-orphan");
+    write_cache(&sandbox, "gone", &error_entry("gone", "plugin removed"));
+    let out = sandbox.tazaa(&["doctor"]);
+    let text = stdout(&out);
+    // Nothing will ever re-check it, so its old failure is not an error.
+    assert!(out.status.success(), "{out:?}");
+    assert!(line(&text, "gone").contains("unknown source"), "{text}");
+    assert!(
+        text.contains("info   gone: cached by a source tazaa does not have"),
+        "{text}"
+    );
+    assert!(text.contains("gone.json"), "{text}");
 }
 
 #[test]

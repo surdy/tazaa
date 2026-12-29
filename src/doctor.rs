@@ -29,9 +29,10 @@ use crate::source::{self, Source, process};
 pub const TIMER_UNIT: &str = "tazaa-refresh.timer";
 pub const SERVICE_UNIT: &str = "tazaa-refresh.service";
 /// Text whose presence in a shell rc file means the hook is installed: the
-/// `eval "$(tazaa init bash)"` line, or the pasted snippet itself.
+/// `eval "$(tazaa init bash)"` line, or the pasted snippet's own call (not
+/// just any mention of `tazaa banner`, such as an alias).
 // TODO(#4): keep in step with the hook block `tazaa install` writes.
-const HOOK_MARKERS: [&str; 2] = ["tazaa init", "tazaa banner"];
+const HOOK_MARKERS: [&str; 2] = ["tazaa init", "command tazaa banner"];
 /// Rc files bash reads at startup, relative to the home directory.
 const RC_FILES: [&str; 3] = [".bashrc", ".bash_profile", ".profile"];
 
@@ -65,6 +66,9 @@ pub fn run(cache: &Cache) -> ExitCode {
 /// Everything doctor found, ready to render.
 pub struct Diagnosis {
     pub sources: Vec<SourceState>,
+    /// Cache entries no current source owns (a removed plugin, an older or
+    /// newer tazaa); `tazaa status` still shows them.
+    pub orphans: Vec<String>,
     pub config: ConfigState,
     pub cache_dir: PathBuf,
     pub timer: TimerState,
@@ -199,10 +203,7 @@ impl Diagnosis {
             match (source.status(), source.detected) {
                 (Status::Unknown, _) => add(
                     Level::Error,
-                    format!(
-                        "{id}: detection did not finish within {}",
-                        config::human(DETECT_LIMIT)
-                    ),
+                    format!("{id}: detection did not finish in time"),
                     &format!("set `enabled = true` or `false` in [sources.{id}] to skip detection"),
                 ),
                 (Status::Disabled, Some(true)) => add(
@@ -271,7 +272,7 @@ impl Diagnosis {
             TimerState::Installed {
                 systemd: Some(unit),
                 ..
-            } if unit.enabled != "enabled" || unit.active != "active" => add(
+            } if !unit.enabled.starts_with("enabled") || unit.active != "active" => add(
                 Level::Warning,
                 format!(
                     "background timer installed but {} and {}",
@@ -286,6 +287,14 @@ impl Diagnosis {
                 Level::Warning,
                 format!("background timer installed without {SERVICE_UNIT}"),
                 "tazaa install",
+            );
+        }
+        for id in &self.orphans {
+            let file = self.cache_dir.join(format!("{id}.json"));
+            add(
+                Level::Info,
+                format!("{}: cached by a source tazaa does not have", clean(id)),
+                &format!("rm {}", clean(&file.display().to_string())),
             );
         }
         if let HookState::NotInstalled = self.hook {
@@ -344,10 +353,16 @@ pub fn diagnose(cache: &Cache) -> Diagnosis {
             settings,
             detected,
         })
+        .collect::<Vec<SourceState>>();
+    let orphans = cached
+        .iter()
+        .filter(|e| !sources.iter().any(|s| s.id == e.source))
+        .map(|e| e.source.clone())
         .collect();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     Diagnosis {
         sources,
+        orphans,
         config: config_state,
         cache_dir: cache.dir().to_path_buf(),
         timer: timer_state(&unit_dir(home.as_deref())),
@@ -402,7 +417,7 @@ fn detect_all(
     jobs: Vec<(Box<dyn Source>, Settings)>,
     limit: Duration,
 ) -> Vec<(&'static str, Settings, Option<bool>)> {
-    let (tx, rx) = mpsc::channel::<(usize, bool)>();
+    let (tx, rx) = mpsc::channel::<(usize, Option<bool>)>();
     let started = Instant::now();
     let mut results: Vec<(&'static str, Settings, Option<bool>)> = Vec::new();
     let mut deadline = started;
@@ -414,11 +429,14 @@ fn detect_all(
         let spawned = thread::Builder::new()
             .name(format!("detect-{}", source.id()))
             .spawn(move || {
-                let (detected, _) = process::with_deadline(this_deadline, || {
+                let (detected, timed_out) = process::with_deadline(this_deadline, || {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.detect()))
                         .unwrap_or(false)
                 });
-                let _ = tx.send((index, detected));
+                // A command stopped at the deadline, or an answer that came
+                // too late, says nothing about whether the source applies.
+                let late = timed_out || Instant::now() > this_deadline;
+                let _ = tx.send((index, (!late).then_some(detected)));
             });
         if spawned.is_err() {
             results[index].2 = Some(false);
@@ -429,7 +447,7 @@ fn detect_all(
     while pending > 0 {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok((index, detected)) => {
-                results[index].2 = Some(detected);
+                results[index].2 = detected;
                 pending -= 1;
             }
             Err(_) => break,
@@ -480,20 +498,10 @@ fn systemctl_query(systemctl: &Path, verb: &str) -> Option<String> {
     });
     let stdout = String::from_utf8_lossy(&output.ok()?.stdout).into_owned();
     let word = stdout.lines().next()?.trim();
-    let known = [
-        "enabled",
-        "disabled",
-        "static",
-        "masked",
-        "linked",
-        "active",
-        "inactive",
-        "failed",
-        "activating",
-        "deactivating",
-        "not-found",
-    ];
-    known.contains(&word).then(|| word.to_string())
+    // One word such as "enabled", "enabled-runtime" or "inactive"; anything
+    // else (an error message) means systemd could not be asked.
+    let is_state = !word.is_empty() && word.chars().all(|c| c.is_ascii_lowercase() || c == '-');
+    is_state.then(|| word.to_string())
 }
 
 fn hook_state(home: Option<&Path>) -> HookState {
@@ -508,7 +516,8 @@ fn hook_state(home: Option<&Path>) -> HookState {
                 && std::fs::read(path).is_ok_and(|bytes| {
                     let text = String::from_utf8_lossy(&bytes);
                     text.lines()
-                        .filter(|line| !line.trim_start().starts_with('#'))
+                        // Ignore comments, whole-line or trailing.
+                        .map(|line| line.split('#').next().unwrap_or(""))
                         .any(|line| HOOK_MARKERS.iter().any(|m| line.contains(m)))
                 })
         })
@@ -528,7 +537,9 @@ pub fn render(d: &Diagnosis, now: u64, colour: bool) -> String {
     let width = d
         .sources
         .iter()
-        .map(|s| clean(&s.id).chars().count())
+        .map(|s| &s.id)
+        .chain(&d.orphans)
+        .map(|id| clean(id).chars().count())
         .max()
         .unwrap_or(0);
     for source in &d.sources {
@@ -553,6 +564,15 @@ pub fn render(d: &Diagnosis, now: u64, colour: bool) -> String {
             let indent = " ".repeat(width + 18);
             let _ = writeln!(out, "  {indent}last error: {}", one_line(message));
         }
+    }
+    for id in &d.orphans {
+        let id = clean(id);
+        let pad = " ".repeat(width - id.chars().count());
+        let label = paint(DIM, "unknown source");
+        let _ = writeln!(
+            out,
+            "  {id}{pad}  {label}  cached result, not from any current source"
+        );
     }
 
     let _ = writeln!(out, "\n{}", paint(BOLD, "Environment"));
@@ -734,6 +754,7 @@ mod tests {
     fn diagnosis(sources: Vec<SourceState>) -> Diagnosis {
         Diagnosis {
             sources,
+            orphans: Vec::new(),
             config: ConfigState::Missing("/c/tazaa/config.toml".into()),
             cache_dir: "/nonexistent/tazaa".into(),
             timer: TimerState::Installed {
@@ -991,6 +1012,29 @@ mod tests {
         fn check(&self) -> anyhow::Result<Report> {
             unreachable!("doctor never checks")
         }
+    }
+
+    #[test]
+    fn a_late_detection_counts_as_unknown_even_while_others_run() {
+        let short = Settings {
+            timeout: Duration::from_millis(200),
+            ..settings(Enabled::Auto)
+        };
+        let jobs: Vec<(Box<dyn Source>, Settings)> = vec![
+            (
+                Box::new(Stuck("late", Some(Duration::from_millis(500)))),
+                short,
+            ),
+            (
+                Box::new(Stuck("slow", Some(Duration::from_millis(800)))),
+                settings(Enabled::Auto),
+            ),
+        ];
+        let detected: Vec<_> = detect_all(jobs, Duration::from_secs(10))
+            .into_iter()
+            .map(|(id, _, d)| (id, d))
+            .collect();
+        assert_eq!(detected, [("late", None), ("slow", Some(true))]);
     }
 
     #[test]
