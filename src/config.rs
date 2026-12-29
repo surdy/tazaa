@@ -207,6 +207,12 @@ impl<'de> Deserialize<'de> for Enabled {
 }
 
 fn optional_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+    duration(d).map(Some)
+}
+
+/// A duration option, for a source's own fields:
+/// `#[serde(deserialize_with = "crate::config::duration")]`.
+pub fn duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
     struct DurationVisitor;
     impl Visitor<'_> for DurationVisitor {
         type Value = Duration;
@@ -225,7 +231,7 @@ fn optional_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>
             parse_duration(v).ok_or_else(|| E::invalid_value(de::Unexpected::Str(v), &self))
         }
     }
-    d.deserialize_any(DurationVisitor).map(Some)
+    d.deserialize_any(DurationVisitor)
 }
 
 /// `"90s"`, `"30m"`, `"6h"`, `"1d"`, `"1w"`, or several together (`"1h30m"`).

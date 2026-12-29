@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use crate::config::{self, Config};
 use crate::report::Report;
 
+pub mod apt;
 pub mod brew;
 pub mod flatpak;
 pub mod fwupd;
@@ -43,6 +44,7 @@ pub fn all(config: &Config) -> Result<Vec<Box<dyn Source>>> {
         configured::<brew::Brew>(config)?,
         configured::<image::Image>(config)?,
         configured::<fwupd::Fwupd>(config)?,
+        configured::<apt::Apt>(config)?,
     ])
 }
 

@@ -1,0 +1,28 @@
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following NEW packages will be installed:
+  linux-image-6.8.0-50-generic
+The following packages have been kept back:
+  held-one held-two
+The following packages will be REMOVED:
+  oldpkg
+The following packages will be upgraded:
+  libc6:i386 linux-image-generic libfoo libbar libbaz tazaa-test
+6 upgraded, 1 newly installed, 1 to remove and 12 not upgraded.
+Remv oldpkg [1.0-1]
+Inst libc6:i386 [2.39-0ubuntu8] (2.39-0ubuntu8.3 Ubuntu:24.04/noble-updates, Ubuntu:24.04/noble-security [i386])
+Inst linux-image-6.8.0-50-generic (6.8.0-50.51 Ubuntu:24.04/noble-updates, Ubuntu:24.04/noble-security [amd64])
+Inst linux-image-generic [6.8.0-49.49] (6.8.0-50.51 Ubuntu:24.04/noble-updates [amd64])
+Inst libfoo [1.0-1] (1.0-1ubuntu0.1+esm1 UbuntuESM:22.04/jammy-infra-security [amd64])
+Inst libbar [2:1.0-1] (2:1.0-1ubuntu0.1~esm2 UbuntuESMApps:22.04/jammy-apps-security [amd64]) [libbaz:amd64 ]
+Inst libbaz [1.0] (1.1+esm1 UbuntuESM:22.04/jammy-infra-updates [amd64])
+Inst tazaa-test [1:1.0] (1:2.0 localhost [all])
+Conf libc6:i386 (2.39-0ubuntu8.3 Ubuntu:24.04/noble-updates, Ubuntu:24.04/noble-security [i386])
+Conf linux-image-6.8.0-50-generic (6.8.0-50.51 Ubuntu:24.04/noble-updates, Ubuntu:24.04/noble-security [amd64])
+Conf linux-image-generic (6.8.0-50.51 Ubuntu:24.04/noble-updates [amd64])
+Conf libfoo (1.0-1ubuntu0.1+esm1 UbuntuESM:22.04/jammy-infra-security [amd64])
+Conf libbar (2:1.0-1ubuntu0.1~esm2 UbuntuESMApps:22.04/jammy-apps-security [amd64])
+Conf libbaz (1.1+esm1 UbuntuESM:22.04/jammy-infra-updates [amd64])
+Conf tazaa-test (1:2.0 localhost [all])
