@@ -71,6 +71,29 @@ fn banner_lists_pending_sources() {
 }
 
 #[test]
+fn banner_hides_sources_disabled_in_the_config() {
+    let sandbox = Sandbox::new("banner-disabled");
+    mixed_cache(&sandbox);
+    sandbox.config("[sources.flatpak]\nenabled = false\n");
+
+    let text = stdout(&sandbox.tazaa(&["banner"]));
+    assert!(!text.contains("flatpak"), "{text}");
+    assert!(text.contains("fwupd"), "{text}");
+}
+
+#[test]
+fn banner_ignores_a_broken_config() {
+    let sandbox = Sandbox::new("banner-bad-config");
+    mixed_cache(&sandbox);
+    sandbox.config("this is not toml [");
+
+    let banner = sandbox.tazaa(&["banner"]);
+    assert!(banner.status.success());
+    assert!(banner.stderr.is_empty());
+    assert!(stdout(&banner).contains("flatpak"));
+}
+
+#[test]
 fn banner_is_silent_when_nothing_is_pending() {
     let sandbox = Sandbox::new("banner-clean");
 

@@ -26,7 +26,12 @@ pub fn print() {
         return;
     };
     let mut stdout = std::io::stdout();
-    let text = render(&cache.read_all(), use_colour(stdout.is_terminal()));
+    // A source disabled in the config stays hidden even before the next
+    // refresh drops its cache file. A broken config falls back to defaults.
+    let config = crate::config::load_lenient();
+    let mut entries = cache.read_all();
+    entries.retain(|entry| config.shows(&entry.source));
+    let text = render(&entries, use_colour(stdout.is_terminal()));
     // A closed stdout (e.g. `tazaa banner | head -0`) must not panic.
     let _ = stdout.write_all(text.as_bytes());
     let _ = stdout.flush();

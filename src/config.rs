@@ -106,7 +106,6 @@ pub fn load() -> Result<Config> {
 
 /// The config if it is present and valid, the defaults otherwise. Never
 /// fails and never prints, so it is safe in a shell startup path.
-#[allow(dead_code)] // For the banner, which must never fail on a bad config.
 pub fn load_lenient() -> Config {
     load().unwrap_or_default()
 }
