@@ -105,7 +105,7 @@ fn refresh(cache: &Cache, force: bool) -> Result<ExitCode> {
 /// a mistake is reported up front by `status` and `refresh` alike.
 fn load_config() -> Result<config::Config> {
     let config = config::load()?;
-    let sources = source::all(&config)?;
+    let (sources, _) = source::with_plugins(&config)?;
     config.check_known(&sources.iter().map(|s| s.id()).collect::<Vec<_>>())?;
     Ok(config)
 }

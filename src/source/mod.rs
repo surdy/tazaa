@@ -17,6 +17,7 @@ pub mod dnf;
 pub mod flatpak;
 pub mod fwupd;
 pub mod image;
+pub mod plugin;
 pub(crate) mod process;
 
 /// `Send` because each check runs on a thread of its own.
@@ -48,6 +49,24 @@ pub fn all(config: &Config) -> Result<Vec<Box<dyn Source>>> {
         configured::<apt::Apt>(config)?,
         configured::<dnf::Dnf>(config)?,
     ])
+}
+
+/// Why plugin files were skipped, one message each.
+pub type Skipped = Vec<String>;
+
+/// [`all`] followed by the user's plugins, and why any plugin files were
+/// skipped (for `refresh` to report; never for the banner).
+pub fn with_plugins(config: &Config) -> Result<(Vec<Box<dyn Source>>, Skipped)> {
+    let mut sources = all(config)?;
+    let builtin: Vec<&str> = sources.iter().map(|s| s.id()).collect();
+    let found = plugin::discover(config, &builtin)?;
+    sources.extend(
+        found
+            .plugins
+            .into_iter()
+            .map(|p| Box::new(p) as Box<dyn Source>),
+    );
+    Ok((sources, found.skipped))
 }
 
 /// A source built from its `[sources.<id>]` table, or its defaults.

@@ -44,7 +44,11 @@ pub fn render(entries: &[CacheEntry], now: u64) -> String {
             }
         }
     }
-    out
+    // Everything above came from other programs (plugins included); keep
+    // terminal control sequences in it from reaching the user's terminal.
+    out.chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect()
 }
 
 fn item_line(item: &Item, width: usize) -> String {
@@ -143,6 +147,18 @@ mod tests {
             render(&[entry], 1_300),
             "flatpak: check failed 5m ago\n  no network\n"
         );
+    }
+
+    #[test]
+    fn control_characters_never_reach_the_terminal() {
+        let mut entry = ok(vec![item("evil\u{1b}[2J", Some("1\r"), Some("2\u{7}"))]);
+        entry.source = "plug\u{1b}]0;x\u{7}in".into();
+        let text = render(&[entry], 1_000);
+        assert!(
+            !text.chars().any(|c| c != '\n' && c.is_control()),
+            "{text:?}"
+        );
+        assert!(text.contains("evil[2J"), "{text}");
     }
 
     #[test]

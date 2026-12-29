@@ -24,7 +24,17 @@ const GRACE: Duration = Duration::from_secs(5);
 
 /// Refresh every configured source. Returns whether all checks succeeded.
 pub fn refresh(cache: &Cache, config: &Config, force: bool) -> Result<bool> {
-    let jobs = source::all(config)?
+    let (sources, skipped) = source::with_plugins(config)?;
+    for reason in skipped {
+        eprintln!("tazaa: {reason}");
+    }
+    // A plugin that was removed leaves no source behind to clean up after it.
+    for entry in cache.read_all() {
+        if !sources.iter().any(|s| s.id() == entry.source) {
+            cache.remove(&entry.source);
+        }
+    }
+    let jobs = sources
         .into_iter()
         .map(|source| {
             let settings = config.settings(

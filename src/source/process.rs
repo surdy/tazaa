@@ -101,12 +101,19 @@ fn stopped<T>(shown: &str, what: &str) -> Result<T> {
     bail!("`{shown}` {what} at the timeout")
 }
 
+/// The most of one stream kept from a command; real tools print far less,
+/// and a runaway one must not exhaust memory.
+const MAX_OUTPUT: u64 = 64 * 1024 * 1024;
+
 fn reader(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     if let Some(mut pipe) = pipe {
         thread::spawn(move || {
             let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
+            // Keep at most MAX_OUTPUT, but drain the rest so the command is
+            // not blocked writing to a pipe nobody reads.
+            let _ = (&mut pipe).take(MAX_OUTPUT).read_to_end(&mut bytes);
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
             let _ = tx.send(bytes);
         });
     }
