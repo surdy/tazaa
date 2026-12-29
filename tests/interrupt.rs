@@ -107,7 +107,12 @@ esac"#,
     }
 
     fn spawn(&self, args: &[&str]) -> Child {
-        Command::new(env!("CARGO_BIN_EXE_tazaa"))
+        self.command(args).spawn().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tazaa"));
+        command
             .args(args)
             .env_clear()
             .env("HOME", self.path("home"))
@@ -116,16 +121,21 @@ esac"#,
             .env("XDG_CONFIG_HOME", self.path("config"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
+            .stderr(Stdio::null());
+        command
     }
 
     /// Start `args`, wait until the hanging check is under way, send `signal`
     /// and check that tazaa died of it, taking the check with it.
     fn interrupt(&self, args: &[&str], signal: i32) {
+        self.interrupt_after(self.command(args), &[], signal);
+    }
+
+    /// [`Self::interrupt`], sending `first` signals before the one that
+    /// must stop it.
+    fn interrupt_after(&self, mut command: Command, first: &[i32], signal: i32) {
         self.hanging_flatpak();
-        let mut tazaa = self.spawn(args);
+        let mut tazaa = command.spawn().unwrap();
         let pids = self.path("pids");
         assert!(wait_for(|| fs::metadata(&pids).is_ok()), "check never ran");
         let text = fs::read_to_string(&pids).unwrap();
@@ -140,8 +150,10 @@ esac"#,
             assert_eq!(blocked & 1 << (sig - 1), 0, "{mask}");
         }
 
-        // SAFETY: plain syscall on a child we have not reaped yet.
-        assert_eq!(unsafe { libc::kill(tazaa.id() as i32, signal) }, 0);
+        for &sig in first.iter().chain([&signal]) {
+            // SAFETY: plain syscall on a child we have not reaped yet.
+            assert_eq!(unsafe { libc::kill(tazaa.id() as i32, sig) }, 0);
+        }
         let mut status = None;
         assert!(
             wait_for(|| {
@@ -196,5 +208,23 @@ fn sigterm_stops_status_refresh_and_its_checks() {
 fn hangup_stops_a_forced_refresh_and_its_checks() {
     let run = Run::new("interrupt-hup");
     run.interrupt(&["refresh", "--force"], libc::SIGHUP);
+    run.next_refresh_runs();
+}
+
+#[test]
+fn an_ignored_hangup_stays_ignored() {
+    use std::os::unix::process::CommandExt;
+    let run = Run::new("interrupt-nohup");
+    let mut command = run.command(&["refresh"]);
+    // As `nohup` starts it.
+    // SAFETY: only an async-signal-safe call between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    // Had the hangup been taken, tazaa would die of it, as it comes first.
+    run.interrupt_after(command, &[libc::SIGHUP], libc::SIGINT);
     run.next_refresh_runs();
 }

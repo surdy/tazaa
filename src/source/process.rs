@@ -92,14 +92,21 @@ const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHU
 /// for them with `sigwait`, so its work is ordinary code rather than a
 /// signal handler. [`capture`] unblocks them again in each command, which
 /// would otherwise inherit the block. A signal that was ignored
-/// when tazaa started (`nohup`, a background job) stays ignored.
+/// when tazaa started (`nohup`, a background job) is left out, so it stays
+/// ignored: Linux queues a blocked signal even when its action is to ignore
+/// it, and `sigwait` would take it.
 pub(crate) fn stop_on_signal() -> Result<()> {
-    // SAFETY: plain libc calls on a sigset_t we own.
+    // SAFETY: plain libc calls on a sigset_t and sigaction we own.
     let set = unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         for sig in STOP_SIGNALS {
-            libc::sigaddset(&mut set, sig);
+            let mut action: libc::sigaction = std::mem::zeroed();
+            let ignored = libc::sigaction(sig, std::ptr::null(), &mut action) == 0
+                && action.sa_sigaction == libc::SIG_IGN;
+            if !ignored {
+                libc::sigaddset(&mut set, sig);
+            }
         }
         let err = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         if err != 0 {
