@@ -85,7 +85,23 @@ fn quote(text: &str, dollar: bool) -> String {
     out
 }
 
-pub fn service_unit(exe: &Path, path_env: &str) -> String {
+/// Variables the refresh needs to see as the installing shell did: PATH to
+/// find the same tools, and the XDG dirs so it writes the cache the banner
+/// reads, with the config the user edits.
+const KEPT_ENV: [&str; 3] = ["PATH", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"];
+
+/// The [`KEPT_ENV`] variables that are set, from this process.
+fn kept_env() -> Vec<(&'static str, String)> {
+    KEPT_ENV
+        .iter()
+        .filter_map(|&key| {
+            let value = std::env::var(key).ok().filter(|v| !v.is_empty())?;
+            Some((key, value))
+        })
+        .collect()
+}
+
+pub fn service_unit(exe: &Path, env: &[(&str, String)]) -> String {
     let exe_text = exe.to_string_lossy();
     format!(
         "# Written by `tazaa install`; `tazaa uninstall` removes it.
@@ -101,17 +117,22 @@ Type=oneshot
 # {code}: a source's check failed. That is recorded in the cache and shown by
 # `tazaa status`, so it does not fail the unit; other errors still do.
 SuccessExitStatus={code}
-# The PATH of the shell that ran `tazaa install`, so the refresh finds the
-# same tools (brew, flatpak, ...) as that shell.
-Environment={path}
-Nice=19
+# As in the shell that ran `tazaa install`: the same tools (brew, flatpak,
+# ...) on PATH, and the same cache and config directories.
+{env}Nice=19
 IOSchedulingClass=idle
 TimeoutStartSec=30min
 ",
         condition = exe_text.replace('%', "%%"),
         exec_start = exec_start(exe),
         code = SOURCE_FAILED,
-        path = quote(&format!("PATH={path_env}"), false),
+        env = env
+            .iter()
+            .map(|(key, value)| format!(
+                "Environment={}\n",
+                quote(&format!("{key}={value}"), false)
+            ))
+            .collect::<String>(),
     )
 }
 
@@ -164,7 +185,10 @@ pub fn add_hook(text: &str) -> Result<(String, HookChange)> {
     }
     let manual = text.lines().any(|line| {
         let line = line.trim_start();
-        !line.starts_with('#') && (line.contains("tazaa init") || line.contains("tazaa banner"))
+        // Not a comment, and not merely a mention (`alias up='tazaa banner'`).
+        !line.starts_with('#')
+            && !line.starts_with("alias ")
+            && (line.contains("tazaa init") || line.contains("tazaa banner"))
     });
     if manual {
         return Ok((text.to_string(), HookChange::Manual));
@@ -323,16 +347,13 @@ pub fn install() -> Result<ExitCode> {
     }
     let dir = unit_dir()?;
     let rc = rc_file()?;
-    let path_env = std::env::var("PATH").unwrap_or_default();
+    let env = kept_env();
     let mut steps = Steps { failed: false };
 
     let service = dir.join(SERVICE);
     let timer = dir.join(TIMER);
     let mut units_ok = true;
-    for (path, text) in [
-        (&service, service_unit(&exe, &path_env)),
-        (&timer, timer_unit()),
-    ] {
+    for (path, text) in [(&service, service_unit(&exe, &env)), (&timer, timer_unit())] {
         match write_unit(path, &text) {
             Ok(what) => println!("{what} {}", path.display()),
             Err(err) => {
@@ -415,6 +436,10 @@ pub fn uninstall() -> Result<ExitCode> {
             &format!("Disabled and stopped {TIMER}"),
             systemctl(&["disable", "--now", TIMER]),
         );
+    }
+    if service.exists() {
+        // A refresh it started may still be running.
+        steps.run(&format!("Stopped {SERVICE}"), systemctl(&["stop", SERVICE]));
     }
     for path in [&timer, &service] {
         match fs::remove_file(path) {
@@ -499,6 +524,10 @@ mod tests {
         assert_eq!(add_hook(text).unwrap().1, HookChange::Manual);
         // A commented-out one does not count.
         assert_eq!(add_hook("# tazaa banner\n").unwrap().1, HookChange::Added);
+        assert_eq!(
+            add_hook("alias up='tazaa banner'\n").unwrap().1,
+            HookChange::Added
+        );
         assert_eq!(remove_hook(text).unwrap(), None);
     }
 
@@ -511,7 +540,7 @@ mod tests {
     #[test]
     fn unit_escapes_the_binary_path() {
         let exe = Path::new("/opt/my tools/50%/$x/ta\"zaa");
-        let unit = service_unit(exe, "/usr/bin:/bin");
+        let unit = service_unit(exe, &[("PATH", "/usr/bin:/bin".into())]);
         assert!(
             unit.contains(r#"ExecStart="/opt/my tools/50%%/$$x/ta\"zaa" refresh"#),
             "{unit}"

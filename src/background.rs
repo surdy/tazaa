@@ -258,14 +258,25 @@ fn kick_service(exe: &Path) -> bool {
     let Some(systemctl) = crate::source::find_program("systemctl") else {
         return false;
     };
-    spawn_detached(Command::new(systemctl).args([
-        "--user",
-        "start",
-        "--no-block",
-        crate::install::SERVICE,
-    ]))
+    // Still detached and unwaited-for, but if systemctl fails (say the bus
+    // is there but not answering), fall back to running the refresh.
+    spawn_detached(
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(SERVICE_OR_REFRESH)
+            .args([
+                "sh".as_ref(),
+                systemctl.as_os_str(),
+                crate::install::SERVICE.as_ref(),
+                exe.as_os_str(),
+            ]),
+    )
     .is_ok()
 }
+
+/// `$1` is systemctl, `$2` the service, `$3` this binary.
+const SERVICE_OR_REFRESH: &str =
+    r#""$1" --user start --no-block "$2" >/dev/null 2>&1 || exec "$3" refresh"#;
 
 /// Spawn `command` in a session of its own with stdio on `/dev/null`, at low
 /// priority, and do not wait for it. Once this process exits the child is
@@ -301,8 +312,14 @@ fn stamp(path: &Path) -> Option<u64> {
 }
 
 /// Create or update a stamp file. Best effort: a missing stamp only means
-/// an extra refresh.
+/// an extra refresh. Anything but a regular file there (a FIFO would block
+/// the open, and with it the shell) is left alone.
 fn touch(path: &Path) {
+    match fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => return,
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return,
+        _ => {}
+    }
     let _ = File::create(path).and_then(|f| f.set_modified(SystemTime::now()));
 }
 

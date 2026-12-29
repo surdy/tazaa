@@ -127,6 +127,12 @@ fn install_adds_timer_and_hook_once_and_uninstall_removes_them() {
     );
     assert!(service.contains("SuccessExitStatus=3"), "{service}");
     assert!(service.contains("IOSchedulingClass=idle"), "{service}");
+    // The service writes the cache the banner reads.
+    let cache_env = format!(
+        "Environment=\"XDG_CACHE_HOME={}\"",
+        home.path("cache").display()
+    );
+    assert!(service.contains(&cache_env), "{service}");
     assert!(timer.contains("OnCalendar=hourly"), "{timer}");
     assert!(timer.contains("Persistent=true"), "{timer}");
     assert_eq!(
@@ -163,7 +169,9 @@ fn install_adds_timer_and_hook_once_and_uninstall_removes_them() {
     assert_eq!(home.read("home/.bashrc"), original);
     assert_eq!(
         home.read("systemctl.log"),
-        "--user disable --now tazaa-refresh.timer\n--user daemon-reload\n"
+        "--user disable --now tazaa-refresh.timer\n\
+         --user stop tazaa-refresh.service\n\
+         --user daemon-reload\n"
     );
 
     // Nothing left to remove is not an error.
@@ -443,5 +451,51 @@ fn banner_stays_quiet_when_the_kick_cannot_run() {
     assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
     // The refresh it may have started fails at once; let it, before the
     // sandbox goes.
+    thread::sleep(Duration::from_millis(500));
+}
+
+#[test]
+fn failed_service_start_falls_back_to_a_direct_refresh() {
+    let home = Home::new("kick-systemd-fails");
+    home.slow_flatpak(0);
+    assert!(home.tazaa(&["install"]).status.success());
+    fs::write(home.path("run/bus"), "").unwrap();
+    let log = home.path("systemctl.log").display().to_string();
+    home.sandbox
+        .fake("systemctl", &format!(r#"echo "$*" >> "{log}"; exit 1"#));
+    fs::write(home.path("systemctl.log"), "").unwrap();
+
+    assert!(home.tazaa(&["banner"]).status.success());
+    assert!(home.wait_for_refresh(Duration::from_secs(15)));
+    assert_eq!(home.flatpak_runs(), 1);
+    assert_eq!(
+        home.read("systemctl.log"),
+        "--user start --no-block tazaa-refresh.service\n"
+    );
+}
+
+#[test]
+fn banner_does_not_block_on_a_fifo_stamp() {
+    let home = Home::new("kick-fifo");
+    fs::create_dir_all(home.path("cache/tazaa")).unwrap();
+    let made = Command::new("mkfifo")
+        .arg(home.path("cache/tazaa/.last-attempt"))
+        .status();
+    if !made.is_ok_and(|s| s.success()) {
+        eprintln!("skipping: no mkfifo");
+        return;
+    }
+    let mut child = home
+        .command(env!("CARGO_BIN_EXE_tazaa"), &["banner"])
+        .spawn()
+        .unwrap();
+    let done = wait_for(Duration::from_secs(5), || {
+        child.try_wait().unwrap().is_some()
+    });
+    if !done {
+        child.kill().unwrap();
+    }
+    assert!(done, "banner blocked on a FIFO stamp");
+    // Let the refresh it started finish before the sandbox goes.
     thread::sleep(Duration::from_millis(500));
 }
