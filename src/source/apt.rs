@@ -207,7 +207,8 @@ fn has_lists(lists_dir: &Path) -> bool {
 fn lists_note(age: Option<Duration>, stale_after: Duration) -> Option<String> {
     let Some(age) = age else {
         return Some(
-            "package lists have never been fetched; run `sudo apt update` to see updates"
+            "package lists have never been fetched; run `sudo apt update` to see updates, \
+             and `tazaa apt enable-refresh` to have apt refresh them daily"
                 .to_string(),
         );
     };
@@ -221,7 +222,8 @@ fn lists_note(age: Option<Duration>, stale_after: Duration) -> Option<String> {
         n => format!("{n} days"),
     };
     Some(format!(
-        "package lists are {age} old; run `sudo apt update` to refresh them"
+        "package lists are {age} old; run `sudo apt update` to refresh them, \
+         and `tazaa apt enable-refresh` to have apt refresh them daily"
     ))
 }
 
@@ -394,7 +396,8 @@ mod tests {
         assert_eq!(lists_note(Some(Duration::from_secs(86_400)), week), None);
         assert_eq!(
             lists_note(Some(Duration::from_secs(9 * 86_400 + 5)), week).unwrap(),
-            "package lists are 9 days old; run `sudo apt update` to refresh them"
+            "package lists are 9 days old; run `sudo apt update` to refresh them, \
+             and `tazaa apt enable-refresh` to have apt refresh them daily"
         );
         assert_eq!(
             lists_note(
@@ -402,7 +405,8 @@ mod tests {
                 Duration::from_secs(3600)
             )
             .unwrap(),
-            "package lists are 5 hours old; run `sudo apt update` to refresh them"
+            "package lists are 5 hours old; run `sudo apt update` to refresh them, \
+             and `tazaa apt enable-refresh` to have apt refresh them daily"
         );
     }
 

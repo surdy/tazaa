@@ -1,3 +1,4 @@
+mod apt_helper;
 mod banner;
 mod cache;
 mod config;
@@ -49,6 +50,11 @@ enum Command {
     },
     /// Explain what tazaa sees: each source's state, the config, the timer and the hook
     Doctor,
+    /// apt-specific helpers
+    Apt {
+        #[command(subcommand)]
+        command: apt_helper::AptCommand,
+    },
 }
 
 fn main() -> ExitCode {
@@ -64,6 +70,10 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode> {
     let command = cli.command.unwrap_or(Command::Status { refresh: false });
     // These two must work, and stay quiet, even without a usable cache location.
+    let command = match command {
+        Command::Apt { command } => return apt_helper::run_command(command),
+        command => command,
+    };
     match command {
         Command::Banner => {
             banner::print();
@@ -93,7 +103,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             print!("{}", status::render(&entries, now(), colour));
             Ok(ExitCode::SUCCESS)
         }
-        Command::Banner | Command::Init { .. } => unreachable!("handled above"),
+        Command::Banner | Command::Init { .. } | Command::Apt { .. } => {
+            unreachable!("handled above")
+        }
     }
 }
 
