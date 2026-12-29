@@ -134,11 +134,44 @@ struct Upgrade {
     arch: String,
     /// `[epoch:]version-release`, epoch only when non-zero.
     evr: String,
+    /// For a package that replaces a differently named installed one
+    /// (dnf's "Obsoleting packages"): that package's name and EVR.
+    replaces: Option<(String, String)>,
 }
 
 impl Upgrade {
+    fn new(name: &str, arch: &str, evr: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            arch: arch.to_string(),
+            evr: evr.to_string(),
+            replaces: None,
+        }
+    }
+
     fn key(&self) -> String {
         format!("{}.{}", self.name, self.arch)
+    }
+}
+
+/// Add a package from the obsoleting section. Such a package may also be an
+/// ordinary upgrade already listed; it is only new when it replaces
+/// something under another name.
+fn add_obsoleter(upgrades: &mut Vec<Upgrade>, obsoleter: Upgrade) -> usize {
+    match upgrades.iter().position(|u| u.key() == obsoleter.key()) {
+        Some(index) => index,
+        None => {
+            upgrades.push(obsoleter);
+            upgrades.len() - 1
+        }
+    }
+}
+
+/// Record what an obsoleter replaces, unless it is the same package name
+/// (then it is an ordinary upgrade).
+fn set_replaces(upgrade: &mut Upgrade, name: &str, evr: &str) {
+    if upgrade.replaces.is_none() && upgrade.name != name {
+        upgrade.replaces = Some((name.to_string(), evr.to_string()));
     }
 }
 
@@ -183,41 +216,52 @@ fn looks_like_evr(token: &str) -> bool {
 /// Parse the text of `dnf check-upgrade` (dnf4 and dnf5): rows of
 /// `name.arch  evr  repo`, where dnf4 moves `evr repo` onto the next line
 /// when the name is too wide for its column. Anything else (metadata
-/// progress, "Last metadata expiration check", headers) is skipped, and the
-/// "Obsoleting Packages" trailer is ignored because the obsoleting packages
-/// are already in the main list.
+/// progress, "Last metadata expiration check", headers) is skipped.
+///
+/// After an "Obsoleting Packages" heading, each unindented row is a
+/// replacing package and the indented rows under it are the installed
+/// packages it replaces. A replacement under a new name is listed only
+/// there, so it is a pending update in its own right.
 fn parse_check_upgrade(output: &str) -> Vec<Upgrade> {
     let mut upgrades = Vec::new();
-    let mut pending_name: Option<&str> = None;
+    let mut obsoleting = false;
+    let mut last_obsoleter: Option<usize> = None;
+    let mut pending_name: Option<(bool, &str)> = None;
     for line in output.lines() {
         if line
             .trim_start()
             .to_ascii_lowercase()
             .starts_with("obsoleting")
         {
-            break;
+            obsoleting = true;
+            pending_name = None;
+            continue;
         }
+        let indented = line.starts_with(char::is_whitespace);
         let cols: Vec<&str> = line.split_whitespace().collect();
         let row = match (pending_name.take(), cols.as_slice()) {
-            (_, [name_arch, evr, _repo]) => Some((*name_arch, *evr)),
-            (Some(name_arch), [evr, _repo]) if line.starts_with(char::is_whitespace) => {
-                Some((name_arch, *evr))
+            (_, [name_arch, evr, _repo]) => Some((indented, *name_arch, *evr)),
+            (Some((was_indented, name_arch)), [evr, _repo]) if indented => {
+                Some((was_indented, name_arch, *evr))
             }
             (_, [name_arch]) if split_name_arch(name_arch).is_some() => {
-                pending_name = Some(name_arch);
+                pending_name = Some((indented, name_arch));
                 None
             }
             _ => None,
         };
-        let Some((name_arch, evr)) = row else {
+        let Some((indented, name_arch, evr)) = row else {
             continue;
         };
-        if let (Some((name, arch)), true) = (split_name_arch(name_arch), looks_like_evr(evr)) {
-            upgrades.push(Upgrade {
-                name: name.to_string(),
-                arch: arch.to_string(),
-                evr: evr.to_string(),
-            });
+        let (Some((name, arch)), true) = (split_name_arch(name_arch), looks_like_evr(evr)) else {
+            continue;
+        };
+        if !obsoleting {
+            upgrades.push(Upgrade::new(name, arch, evr));
+        } else if !indented {
+            last_obsoleter = Some(add_obsoleter(&mut upgrades, Upgrade::new(name, arch, evr)));
+        } else if let Some(index) = last_obsoleter {
+            set_replaces(&mut upgrades[index], name, evr);
         }
     }
     upgrades
@@ -226,14 +270,20 @@ fn parse_check_upgrade(output: &str) -> Vec<Upgrade> {
 #[derive(Deserialize)]
 struct Dnf5CheckUpgrade {
     #[serde(default)]
-    upgrades: Vec<Dnf5Upgrade>,
+    upgrades: Vec<Dnf5Package>,
+    #[serde(default)]
+    obsoleting_packages: Vec<Dnf5Package>,
 }
 
 #[derive(Deserialize)]
-struct Dnf5Upgrade {
+struct Dnf5Package {
     name: String,
     arch: String,
     evr: String,
+    /// Only on entries of `obsoleting_packages`: the installed packages
+    /// they replace.
+    #[serde(default)]
+    obsoletes: Vec<Dnf5Package>,
 }
 
 fn parse_dnf5_check_upgrade_json(output: &str) -> Result<Vec<Upgrade>> {
@@ -242,15 +292,18 @@ fn parse_dnf5_check_upgrade_json(output: &str) -> Result<Vec<Upgrade>> {
     }
     let parsed: Dnf5CheckUpgrade =
         serde_json::from_str(output).context("parsing `dnf5 check-upgrade --json`")?;
-    Ok(parsed
+    let mut upgrades: Vec<Upgrade> = parsed
         .upgrades
-        .into_iter()
-        .map(|u| Upgrade {
-            name: u.name,
-            arch: u.arch,
-            evr: u.evr,
-        })
-        .collect())
+        .iter()
+        .map(|u| Upgrade::new(&u.name, &u.arch, &u.evr))
+        .collect();
+    for o in &parsed.obsoleting_packages {
+        let index = add_obsoleter(&mut upgrades, Upgrade::new(&o.name, &o.arch, &o.evr));
+        for replaced in &o.obsoletes {
+            set_replaces(&mut upgrades[index], &replaced.name, &replaced.evr);
+        }
+    }
+    Ok(upgrades)
 }
 
 /// `name-[epoch:]version-release.arch` → `name.arch`.
@@ -472,12 +525,18 @@ fn report(
             if arches[u.name.as_str()].len() > 1 {
                 detail.push(u.arch.clone());
             }
+            if let Some((name, _)) = &u.replaces {
+                detail.push(format!("replaces {name}"));
+            }
             if let Some(a) = advisory {
                 detail.push(format!("{} {}", a.severity.to_ascii_lowercase(), a.id));
             }
             Item {
                 name: u.name.clone(),
-                current: installed.get(&key).cloned(),
+                current: installed
+                    .get(&key)
+                    .cloned()
+                    .or_else(|| u.replaces.as_ref().map(|(_, evr)| evr.clone())),
                 available: Some(u.evr.clone()),
                 severity: if advisory.is_some() {
                     Severity::Critical
@@ -512,6 +571,10 @@ mod tests {
     const DNF4_NARROW: &str = include_str!("../../tests/fixtures/dnf4-check-upgrade-narrow.txt");
     const DNF4_OBSOLETES: &str =
         include_str!("../../tests/fixtures/dnf4-check-upgrade-obsoletes.txt");
+    const DNF5_OBSOLETES: &str =
+        include_str!("../../tests/fixtures/dnf5-check-upgrade-obsoletes.json");
+    const DNF5_OBSOLETES_TEXT: &str =
+        include_str!("../../tests/fixtures/dnf5-check-upgrade-obsoletes.txt");
     const DNF4_INFO: &str = include_str!("../../tests/fixtures/dnf4-updateinfo-list.txt");
     const RPM_QUERY: &str = include_str!("../../tests/fixtures/dnf-rpm-query.txt");
 
@@ -552,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn obsoleting_trailer_is_ignored() {
+    fn obsoleting_section_adds_only_renamed_replacements() {
         let upgrades = parse_check_upgrade(DNF4_OBSOLETES);
         let names: Vec<String> = upgrades.iter().map(Upgrade::key).collect();
         assert_eq!(
@@ -560,8 +623,40 @@ mod tests {
             [
                 "grub2-common.noarch",
                 "grub2-tools.x86_64",
-                "python-unversioned-command.noarch"
+                "python-unversioned-command.noarch",
+                "grub2-tools-efi.x86_64",
             ]
+        );
+        // Obsoleting itself is just an upgrade.
+        assert_eq!(upgrades[1].replaces, None);
+        assert_eq!(
+            upgrades[3].replaces,
+            Some((
+                "grub2-tools-extra".to_string(),
+                "1:2.06-94.el9.rocky.0.2".to_string()
+            ))
+        );
+        assert_eq!(upgrades[3].evr, "1:2.06-104.el9_9.rocky.0.1");
+
+        let report = report(&upgrades, &[], &HashMap::new());
+        let efi = &report.items[3];
+        assert_eq!(efi.current.as_deref(), Some("1:2.06-94.el9.rocky.0.2"));
+        assert_eq!(efi.detail.as_deref(), Some("replaces grub2-tools-extra"));
+    }
+
+    #[test]
+    fn dnf5_json_obsoleting_packages() {
+        let upgrades = parse_dnf5_check_upgrade_json(DNF5_OBSOLETES).unwrap();
+        assert_eq!(upgrades, parse_check_upgrade(DNF5_OBSOLETES_TEXT));
+        let keys: Vec<String> = upgrades.iter().map(Upgrade::key).collect();
+        assert_eq!(keys, ["grub2-tools.x86_64", "grub2-tools-efi.x86_64"]);
+        assert_eq!(upgrades[0].replaces, None);
+        assert_eq!(
+            upgrades[1].replaces,
+            Some((
+                "grub2-tools-extra".to_string(),
+                "1:2.12-40.fc45".to_string()
+            ))
         );
     }
 

@@ -45,12 +45,15 @@ if [ -z "$(pending_sec | grep -E "(Important|Critical)" || true)" ]; then
 fi
 # An old kernel-core, recorded in the rpm database only: enough for dnf to
 # offer the kernel upgrade without installing a kernel into the container.
-url=$(dnf -q repoquery --location kernel-core 2>/dev/null | sort -V | head -n1)
-count=$(dnf -q repoquery kernel-core 2>/dev/null | sort -u | wc -l)
-if [ -n "$url" ] && [ "$count" -gt 1 ]; then
+# Sort the download URLs by file name, not by mirror, to get the oldest.
+url=$(dnf -q repoquery --location kernel-core 2>/dev/null \
+    | awk -F/ '{print $NF " " $0}' | sort -V | head -n1 | cut -d' ' -f2)
+if [ -n "$url" ]; then
     curl -sSfL -o /tmp/kernel-core.rpm "$url"
     rpm -i --justdb --nodeps --noscripts /tmp/kernel-core.rpm
-    echo "kernel" >&3
+    status=0
+    dnf -q check-upgrade kernel-core || status=$?
+    [ "$status" -ne 100 ] || echo "kernel" >&3
 fi
 useradd -m tester
 pending_sec | grep -E "(Important|Critical)" | sed 's/^/critical /' >&3 || true
@@ -89,7 +92,14 @@ for image in "${images[@]}"; do
         echo "  skip: no older kernel-core in the repos"
     fi
     if grep -q '^critical ' <<<"$facts"; then
-        check "Important/Critical advisory marked critical" 'grep -q "\"severity\": \"critical\"" <<<"$cache" && grep -qE "\((.*, )?(important|critical) " <<<"$status"'
+        check "Important/Critical advisory marked critical in the cache" 'grep -q "\"severity\": \"critical\"" <<<"$cache"'
+        # Every package dnf itself says has a pending Important/Critical fix.
+        for pkg in $(grep '^critical ' <<<"$facts" \
+            | grep -oE "[^ ]+-[^ -]+-[^ -]+\.(noarch|x86_64|i686|aarch64)" \
+            | sed -E "s/-[^-]+-[^-]+$//" | sort -u); do
+            re=$(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"$pkg")
+            check "$pkg marked critical" 'grep -qE "^  $re +.*\((.*, )?(important|critical) " <<<"$status"'
+        done
     else
         echo "  skip: no Important/Critical advisory pending here; severity mapping is covered by fixture tests"
     fi

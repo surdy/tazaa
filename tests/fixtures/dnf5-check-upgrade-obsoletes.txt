@@ -1,0 +1,7 @@
+Upgrades
+grub2-tools.x86_64           1:2.12-45.fc45 updates
+Obsoleting packages
+grub2-tools.x86_64           1:2.12-45.fc45 updates
+    grub2-tools.x86_64       1:2.12-40.fc45 anaconda
+grub2-tools-efi.x86_64       1:2.12-45.fc45 updates
+    grub2-tools-extra.x86_64 1:2.12-40.fc45 anaconda
