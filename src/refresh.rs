@@ -11,6 +11,7 @@ use anyhow::{Result, anyhow};
 use crate::cache::Cache;
 use crate::config::{self, Config, Enabled, Settings};
 use crate::report::{CacheEntry, Outcome, Report};
+use crate::seen::{self, Seen};
 use crate::source::{self, Source, process};
 
 /// A failed check is retried after this long, or after its interval if that
@@ -78,6 +79,8 @@ enum Step {
 /// Run the due checks on threads of their own and record each result as it
 /// arrives, so one slow source never holds back another. Detection runs on
 /// the source's thread too, under the same timeout, in case it is slow.
+/// Results are recorded on this thread alone, so the first-seen record
+/// ([`crate::seen`]) has a single writer.
 fn check_all(
     cache: &Cache,
     jobs: Vec<(Box<dyn Source>, Settings)>,
@@ -89,6 +92,13 @@ fn check_all(
         .into_iter()
         .map(|e| (e.source.clone(), e))
         .collect();
+    let mut seen = Seen::load(cache);
+    let boot = seen::boot_id();
+    let mut recorder = Recorder {
+        cache,
+        seen: &mut seen,
+        boot: boot.as_deref(),
+    };
     let (tx, rx) = mpsc::channel::<Done>();
     // index -> (id, timeout, when it started)
     let mut running: HashMap<usize, (&'static str, Duration, Instant)> = HashMap::new();
@@ -170,7 +180,7 @@ fn check_all(
                 for index in overdue {
                     let (id, timeout, started) = running.remove(&index).expect("listed above");
                     let message = format!("timed out after {}", config::human(timeout));
-                    all_ok &= record(cache, id, started.elapsed(), Err(anyhow!(message)))?;
+                    all_ok &= recorder.record(id, started.elapsed(), Err(anyhow!(message)))?;
                 }
                 continue;
             }
@@ -195,30 +205,60 @@ fn check_all(
             )),
             (true, Ok(_)) => Err(anyhow!("timed out after {}", config::human(timeout))),
         };
-        all_ok &= record(cache, id, done.elapsed, result)?;
+        all_ok &= recorder.record(id, done.elapsed, result)?;
+    }
+    // Sources whose cache files are gone (not detected, disabled, removed
+    // plugins) are forgotten here too.
+    let cached: Vec<String> = cache.read_all().into_iter().map(|e| e.source).collect();
+    if seen.retain(|id| cached.iter().any(|c| c == id)) {
+        save_seen(&seen, cache);
     }
     Ok(all_ok)
 }
 
-/// Cache one result, reporting a failure on stderr. Returns whether it passed.
-fn record(cache: &Cache, id: &str, elapsed: Duration, result: Result<Report>) -> Result<bool> {
-    let ok = result.is_ok();
-    let outcome = match result {
-        Ok(report) => Outcome::Ok { report },
-        Err(err) => {
-            eprintln!("tazaa: {id}: {err:#}");
-            Outcome::Error {
-                message: format!("{err:#}"),
+struct Recorder<'a> {
+    cache: &'a Cache,
+    seen: &'a mut Seen,
+    boot: Option<&'a str>,
+}
+
+impl Recorder<'_> {
+    /// Cache one result, reporting a failure on stderr, and note when the
+    /// items of a successful one were first seen. Returns whether it passed.
+    fn record(&mut self, id: &str, elapsed: Duration, result: Result<Report>) -> Result<bool> {
+        let checked_at = crate::now();
+        let ok = result.is_ok();
+        let outcome = match result {
+            Ok(report) => {
+                self.seen.observe(id, &report, checked_at, self.boot);
+                Outcome::Ok { report }
             }
+            Err(err) => {
+                eprintln!("tazaa: {id}: {err:#}");
+                Outcome::Error {
+                    message: format!("{err:#}"),
+                }
+            }
+        };
+        self.cache.write(&CacheEntry {
+            source: id.to_string(),
+            checked_at,
+            duration_ms: elapsed.as_millis() as u64,
+            outcome,
+        })?;
+        if ok {
+            save_seen(self.seen, self.cache);
         }
-    };
-    cache.write(&CacheEntry {
-        source: id.to_string(),
-        checked_at: crate::now(),
-        duration_ms: elapsed.as_millis() as u64,
-        outcome,
-    })?;
-    Ok(ok)
+        Ok(ok)
+    }
+}
+
+/// The record is a convenience for the age rules: failing to write it is
+/// worth a warning, not a failed refresh.
+fn save_seen(seen: &Seen, cache: &Cache) {
+    if let Err(err) = seen.save(cache) {
+        eprintln!("tazaa: {err:#}");
+    }
 }
 
 #[cfg(test)]
@@ -397,6 +437,48 @@ mod tests {
             }
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn first_seen_survives_failures_and_follows_the_cache() {
+        let (cache, dir) = cache("seen");
+        let run = |jobs| check_all(&cache, jobs, true, GRACE).unwrap();
+        assert!(run(vec![
+            job("a", "echo pkg", 10_000),
+            job("b", "echo x", 10_000)
+        ]));
+        let first = Seen::load(&cache);
+        let since = first.item_since("a", "pkg").unwrap();
+        assert!(first.item_since("b", "x").is_some());
+        // Backdate it so a later sighting would be told apart.
+        let mut backdated = Seen::default();
+        backdated.observe("a", &report_of(&cache, "a"), since - 100, None);
+        backdated.observe("b", &report_of(&cache, "b"), since - 100, None);
+        backdated.save(&cache).unwrap();
+
+        // A failed check keeps the record; a successful one keeps the time.
+        assert!(!run(vec![
+            job("a", "exit 3", 10_000),
+            job("b", "echo x", 10_000)
+        ]));
+        let seen = Seen::load(&cache);
+        assert_eq!(seen.item_since("a", "pkg"), Some(since - 100));
+        assert_eq!(seen.item_since("b", "x"), Some(since - 100));
+
+        // A source whose cache file is gone is forgotten.
+        cache.remove("b");
+        assert!(run(vec![job("a", "echo pkg", 10_000)]));
+        let seen = Seen::load(&cache);
+        assert_eq!(seen.item_since("a", "pkg"), Some(since - 100));
+        assert_eq!(seen.item_since("b", "x"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn report_of(cache: &Cache, id: &str) -> Report {
+        match outcome(cache, id) {
+            Outcome::Ok { report } => report,
+            other => panic!("{other:?}"),
+        }
     }
 
     fn entry(outcome: Outcome, checked_at: u64) -> CacheEntry {

@@ -17,6 +17,9 @@
 //!   refresh that is still running, or that keeps failing before it gets
 //!   anywhere (say, a broken config), costs one spawn per back-off rather
 //!   than one per shell.
+//! - `.first-seen.json`: when each pending item and reboot was first seen,
+//!   for the age rules; written by a refresh, read by the readers only when
+//!   an age rule is set. See [`crate::seen`].
 //!
 //! # The kick
 //!

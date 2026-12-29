@@ -40,24 +40,9 @@ impl Cache {
     /// Write to a temporary file in the same directory, then rename over the
     /// target, so a reader sees either the old entry or the new one.
     pub fn write(&self, entry: &CacheEntry) -> Result<()> {
-        fs::create_dir_all(&self.dir)
-            .with_context(|| format!("creating {}", self.dir.display()))?;
-        let target = self.path_for(&entry.source);
-        let tmp = self
-            .dir
-            .join(format!(".{}.json.{}.tmp", entry.source, std::process::id()));
-        let result = (|| -> Result<()> {
-            let mut file = fs::File::create(&tmp)?;
-            file.write_all(&serde_json::to_vec_pretty(entry)?)?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            fs::rename(&tmp, &target)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result.with_context(|| format!("writing {}", target.display()))
+        let mut bytes = serde_json::to_vec_pretty(entry)?;
+        bytes.push(b'\n');
+        write_atomic(&self.dir, &format!("{}.json", entry.source), &bytes)
     }
 
     /// Forget a source, e.g. because it no longer applies to this machine.
@@ -84,6 +69,25 @@ impl Cache {
         entries.sort_by(|a, b| a.source.cmp(&b.source));
         entries
     }
+}
+
+/// Replace `dir/name` atomically: write a temporary file beside it, then
+/// rename it over the target, so a reader sees the old bytes or the new.
+pub fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let target = dir.join(name);
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, &target)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.with_context(|| format!("writing {}", target.display()))
 }
 
 fn is_entry_file(path: &Path) -> bool {

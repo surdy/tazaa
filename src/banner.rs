@@ -9,7 +9,8 @@ use std::fmt::Write as _;
 use std::io::{IsTerminal, Write as _};
 
 use crate::cache::Cache;
-use crate::report::{CacheEntry, Outcome, Report, Severity};
+use crate::report::{Outcome, Report, Severity};
+use crate::rules::{Evaluated, Reason};
 
 /// How many critical items to name on one line before summarising the rest.
 const MAX_NAMED: usize = 5;
@@ -32,10 +33,9 @@ pub fn print() {
     let mut entries = cache.read_all();
     entries.retain(|entry| config.shows(&entry.source));
     // The user's rules decide what else is critical; see `crate::rules`.
-    let entries: Vec<CacheEntry> = crate::rules::evaluate(entries, &config.rules)
-        .into_iter()
-        .map(|e| e.entry)
-        .collect();
+    // The first-seen record is read only when an age rule needs it.
+    let seen = crate::seen::Seen::load_for(&cache, &config.rules);
+    let entries = crate::rules::evaluate(entries, &config.rules, &seen, crate::now());
     let text = render(&entries, use_colour(stdout.is_terminal()));
     // A closed stdout (e.g. `tazaa banner | head -0`) must not panic.
     let _ = stdout.write_all(text.as_bytes());
@@ -50,13 +50,16 @@ pub(crate) fn use_colour(is_terminal: bool) -> bool {
 
 /// One header line, then one line per source with something pending.
 /// Empty when nothing is pending, the cache is empty, or every check failed.
-pub fn render(entries: &[CacheEntry], colour: bool) -> String {
-    let pending: Vec<(&str, &Report)> = entries
+/// Item severities are the evaluated ones, rules applied.
+pub fn render(entries: &[Evaluated], colour: bool) -> String {
+    let pending: Vec<(&str, &Report, Option<&Reason>)> = entries
         .iter()
-        .filter_map(|entry| match &entry.outcome {
-            Outcome::Ok { report } if !report.items.is_empty() || report.reboot_required => {
-                Some((entry.source.as_str(), report))
-            }
+        .filter_map(|evaluated| match &evaluated.entry.outcome {
+            Outcome::Ok { report } if !report.items.is_empty() || report.reboot_required => Some((
+                evaluated.entry.source.as_str(),
+                report,
+                evaluated.reboot.as_ref(),
+            )),
             _ => None,
         })
         .collect();
@@ -72,7 +75,7 @@ pub fn render(entries: &[CacheEntry], colour: bool) -> String {
     };
     let width = pending
         .iter()
-        .map(|(s, _)| clean(s).chars().count())
+        .map(|(s, _, _)| clean(s).chars().count())
         .max()
         .unwrap_or(0);
     let mut out = String::new();
@@ -81,7 +84,7 @@ pub fn render(entries: &[CacheEntry], colour: bool) -> String {
         "{}",
         paint(DIM, "Updates pending (run `tazaa` for details):")
     );
-    for (source, report) in pending {
+    for (source, report, reboot) in pending {
         let source = clean(source);
         let pad = " ".repeat(width - source.chars().count());
         let mut parts = Vec::new();
@@ -109,8 +112,10 @@ pub fn render(entries: &[CacheEntry], colour: bool) -> String {
             let text = format!("{} critical: {names}", critical.len());
             parts.push(paint(RED, &text));
         }
-        if report.reboot_required {
-            parts.push(paint(YELLOW, "reboot needed"));
+        match reboot {
+            _ if !report.reboot_required => {}
+            None => parts.push(paint(YELLOW, "reboot needed")),
+            Some(why) => parts.push(paint(RED, &clean(&crate::rules::critical_reboot(why)))),
         }
         let _ = writeln!(out, "  {}{pad}  {}", paint(BOLD, &source), parts.join(", "));
     }
@@ -126,7 +131,15 @@ fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::Item;
+    use crate::report::{CacheEntry, Item};
+    use crate::rules::{Rules, evaluate};
+    use crate::seen::Seen;
+
+    /// The banner for entries as cached, with no rules but the sources' own.
+    fn render(entries: &[CacheEntry], colour: bool) -> String {
+        let evaluated = evaluate(entries.to_vec(), &Rules::default(), &Seen::default(), 0);
+        super::render(&evaluated, colour)
+    }
 
     fn item(name: &str, severity: Severity) -> Item {
         Item {
@@ -238,6 +251,30 @@ mod tests {
         );
         assert!(text.contains("\x1b[33mreboot needed\x1b[0m"), "{text}");
         assert!(!render(&[entry("dnf", vec![], true)], false).contains('\x1b'));
+    }
+
+    #[test]
+    fn a_reboot_pending_too_long_is_critical() {
+        let entries = vec![entry("image", Vec::new(), true)];
+        let mut seen = Seen::default();
+        if let Outcome::Ok { report } = &entries[0].outcome {
+            seen.observe("image", report, 0, None);
+        }
+        let rules = Rules {
+            reboot_pending_longer_than: Some(std::time::Duration::from_secs(3 * 86_400)),
+            ..Rules::default()
+        };
+        let evaluated = evaluate(entries, &rules, &seen, 5 * 86_400);
+        assert_eq!(
+            super::render(&evaluated, false),
+            "Updates pending (run `tazaa` for details):\n\
+             \x20 image  reboot needed (critical: pending 5 days)\n"
+        );
+        let text = super::render(&evaluated, true);
+        assert!(
+            text.contains("\x1b[1;31mreboot needed (critical: pending 5 days)\x1b[0m"),
+            "{text}"
+        );
     }
 
     #[test]

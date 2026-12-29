@@ -9,6 +9,7 @@ mod install;
 mod refresh;
 mod report;
 mod rules;
+mod seen;
 mod source;
 mod status;
 
@@ -110,7 +111,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             let mut entries = cache.read_all();
             entries.retain(|e| config.shows(&e.source));
-            let entries = rules::evaluate(entries, &config.rules);
+            let seen = seen::Seen::load_for(&cache, &config.rules);
+            let entries = rules::evaluate(entries, &config.rules, &seen, now());
             let colour = banner::use_colour(std::io::stdout().is_terminal());
             print!("{}", status::render(&entries, now(), colour));
             Ok(ExitCode::SUCCESS)

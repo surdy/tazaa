@@ -29,12 +29,17 @@
 //! ```toml
 //! [rules]
 //! watchlist = ["openssl*", "kernel*", "brew:git", "flatpak:org.mozilla.firefox"]
+//! pending_longer_than = "14d"
+//! reboot_pending_longer_than = "3d"
 //! ```
 //!
 //! Names on the watchlist are critical whenever they have a pending update,
-//! in any source or, with a `<source>:` prefix, in that source only. Rules
-//! are applied when the cache is read, so a change needs no refresh. See
-//! [`crate::rules`] for how entries are matched.
+//! in any source or, with a `<source>:` prefix, in that source only. An
+//! update pending longer than `pending_longer_than`, and a reboot needed for
+//! longer than `reboot_pending_longer_than`, are critical too; both are off
+//! unless set. Rules are applied when the cache is read, so a change needs
+//! no refresh. See [`crate::rules`] for how entries are matched and how long
+//! something has been pending is measured.
 //!
 //! # Readers that must never fail
 //!
@@ -144,6 +149,17 @@ fn parse(text: &str) -> Result<Config> {
             bail!("[sources.{id}] timeout must be greater than zero");
         }
     }
+    for (key, value) in [
+        ("pending_longer_than", config.rules.pending_longer_than),
+        (
+            "reboot_pending_longer_than",
+            config.rules.reboot_pending_longer_than,
+        ),
+    ] {
+        if value == Some(Duration::ZERO) {
+            bail!("[rules] {key} must be greater than zero");
+        }
+    }
     Ok(config)
 }
 
@@ -230,7 +246,9 @@ impl<'de> Deserialize<'de> for Enabled {
     }
 }
 
-fn optional_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+pub(crate) fn optional_duration<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Duration>, D::Error> {
     duration(d).map(Some)
 }
 
@@ -418,6 +436,19 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_age_rules() {
+        let config =
+            parse("[rules]\npending_longer_than = \"14d\"\nreboot_pending_longer_than = \"36h\"\n")
+                .unwrap();
+        assert_eq!(config.rules.pending_longer_than, Some(14 * 24 * HOUR));
+        assert_eq!(config.rules.reboot_pending_longer_than, Some(36 * HOUR));
+        let config = parse("[rules]\n").unwrap();
+        assert_eq!(config.rules.pending_longer_than, None);
+        assert_eq!(config.rules.reboot_pending_longer_than, None);
+        assert!(!config.rules.need_ages());
+    }
+
+    #[test]
     fn bad_rules_are_explained_with_their_line() {
         for (text, expected) in [
             ("[rules]\n\nwatchlist = [\"brew:\"]\n", "line 3"),
@@ -426,6 +457,16 @@ mod tests {
             ("[rules]\nwatchlist = \"git\"\n", "sequence"),
             ("[rules]\nwatchlist = [1]\n", "string"),
             ("[rules]\nwatchlst = []\n", "watchlst"),
+            ("[rules]\n\npending_longer_than = \"2 weeks\"\n", "line 3"),
+            (
+                "[rules]\npending_longer_than = \"0d\"\n",
+                "greater than zero",
+            ),
+            (
+                "[rules]\nreboot_pending_longer_than = \"0s\"\n",
+                "reboot_pending_longer_than must be greater than zero",
+            ),
+            ("[rules]\npending_longer = \"14d\"\n", "pending_longer"),
         ] {
             let err = format!("{:#}", parse(text).unwrap_err());
             assert!(err.contains(expected), "{text:?} gave: {err}");

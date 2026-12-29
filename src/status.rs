@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use crate::report::{Item, Outcome};
-use crate::rules::{Evaluated, Reason};
+use crate::rules::{Evaluated, Reason, critical_reboot, long_age};
 
 const RED: &str = "\x1b[1;31m";
 const RESET: &str = "\x1b[0m";
@@ -44,18 +44,25 @@ pub fn render(entries: &[Evaluated], now: u64, colour: bool) -> String {
                     0 => String::new(),
                     n => format!(", {}", paint(&format!("{n} critical"))),
                 };
-                let reboot = if report.reboot_required {
-                    ", reboot needed"
-                } else {
-                    ""
+                let reboot = match (&evaluated.reboot, report.reboot_required) {
+                    (_, false) => String::new(),
+                    (None, true) => ", reboot needed".to_string(),
+                    (Some(why), true) => format!(", {}", paint(&clean(&critical_reboot(why)))),
                 };
                 let _ = writeln!(out, "{source}: {summary}{critical}{reboot} (checked {age})");
                 let width = report.items.iter().map(|i| i.name.len()).max().unwrap_or(0);
-                for (item, reason) in evaluated.items() {
+                let ages = evaluated.ages.iter().chain(std::iter::repeat(&None));
+                for ((item, reason), age) in evaluated.items().zip(ages) {
                     let line = clean(&item_line(item, width));
                     let line = line.trim_end();
                     let _ = match reason {
-                        None => writeln!(out, "  {line}"),
+                        // With an age rule on, say how long anything older
+                        // than a day has been waiting, so the user sees
+                        // what is getting close.
+                        None => match age.filter(|a| a.as_secs() >= 86_400) {
+                            Some(age) => writeln!(out, "  {line}  pending {}", long_age(age)),
+                            None => writeln!(out, "  {line}"),
+                        },
                         Some(reason) => {
                             let why = match reason {
                                 Reason::Source => format!("marked by {source}"),
@@ -123,10 +130,15 @@ mod tests {
     use super::*;
     use crate::report::{CacheEntry, Report, Severity};
     use crate::rules::{Rules, evaluate};
+    use crate::seen::Seen;
 
     /// The plain-text view with no rules but the sources' own.
     fn plain(entries: Vec<CacheEntry>, now: u64) -> String {
-        render(&evaluate(entries, &Rules::default()), now, false)
+        render(
+            &evaluate(entries, &Rules::default(), &Seen::default(), now),
+            now,
+            false,
+        )
     }
 
     fn item(name: &str, current: Option<&str>, available: Option<&str>) -> Item {
@@ -217,8 +229,9 @@ mod tests {
         ]);
         let rules = Rules {
             watchlist: vec![crate::rules::Watch::parse("*firefox*").unwrap()],
+            ..Rules::default()
         };
-        let evaluated = evaluate(vec![entry], &rules);
+        let evaluated = evaluate(vec![entry], &rules, &Seen::default(), 1_000);
         assert_eq!(
             render(&evaluated, 1_000, false),
             "flatpak: 3 updates, 2 critical (checked just now)\n\
@@ -237,6 +250,47 @@ mod tests {
             "{coloured}"
         );
         assert!(!render(&evaluated, 1_000, false).contains('\x1b'));
+    }
+
+    #[test]
+    fn shows_age_rules_and_how_long_items_have_waited() {
+        const DAY: u64 = 86_400;
+        let mut entry = ok(vec![
+            item("org.example.Old", Some("1.0"), Some("1.1")),
+            item("org.example.Week", None, Some("2.0")),
+            item("org.example.New", None, Some("3.0")),
+        ]);
+        let now = 30 * DAY;
+        let mut seen = Seen::default();
+        let Outcome::Ok { report } = &mut entry.outcome else {
+            unreachable!()
+        };
+        report.reboot_required = true;
+        let mut sighting = report.clone();
+        sighting.items.truncate(1);
+        seen.observe("flatpak", &sighting, now - 21 * DAY, None);
+        sighting.items = report.items[..2].to_vec();
+        seen.observe("flatpak", &sighting, now - 7 * DAY - 5, None);
+        seen.observe("flatpak", report, now - 3600, None);
+        let rules = Rules {
+            pending_longer_than: Some(std::time::Duration::from_secs(14 * DAY)),
+            reboot_pending_longer_than: Some(std::time::Duration::from_secs(3 * DAY)),
+            ..Rules::default()
+        };
+        let evaluated = evaluate(vec![entry], &rules, &seen, now);
+        assert_eq!(
+            render(&evaluated, now, false),
+            "flatpak: 3 updates, 1 critical, reboot needed (critical: pending 21 days) (checked 29d ago)\n\
+             ! org.example.Old   1.0 -> 1.1  (system, stable)  critical: pending 21 days\n\
+             \x20 org.example.Week  2.0  (system, stable)  pending 7 days\n\
+             \x20 org.example.New   3.0  (system, stable)\n\
+             \x20 apply: flatpak update\n"
+        );
+        let coloured = render(&evaluated, now, true);
+        assert!(
+            coloured.contains("\x1b[1;31mreboot needed (critical: pending 21 days)\x1b[0m"),
+            "{coloured}"
+        );
     }
 
     #[test]

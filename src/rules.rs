@@ -47,17 +47,39 @@
 //! pattern such as `*firefox*` or `org.mozilla.*`; plain `firefox` does not
 //! match.
 //!
+//! # Age rules
+//!
+//! ```toml
+//! [rules]
+//! pending_longer_than = "14d"        # an update waiting this long is critical
+//! reboot_pending_longer_than = "3d"  # so is a reboot needed for this long
+//! ```
+//!
+//! Both are off unless set, and take a duration like the source intervals
+//! ("36h", "14d", "2w"). An update pending longer than `pending_longer_than`
+//! is critical, and `tazaa status` says for how long (`critical: pending 21
+//! days`). A reboot needed for longer than `reboot_pending_longer_than` makes
+//! that source's "reboot needed" critical, in the banner and in status.
+//!
+//! The clock starts when a refresh first sees the item (or the reboot), not
+//! when the update was published, so right after the first refresh nothing
+//! is old. It keeps running while the item stays pending, even as newer
+//! versions of it arrive, and starts again once it has been applied; see
+//! [`crate::seen`] for the details.
+//!
 //! # Adding a rule kind
 //!
 //! A rule kind is a field of [`Rules`] (a key of `[rules]`), checked in
 //! [`evaluate`], and a variant of [`Reason`] saying why it fired.
 
 use std::fmt;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
 use crate::report::{CacheEntry, Item, Outcome, Severity};
+use crate::seen::Seen;
 
 /// The `[rules]` table of the config file.
 #[derive(Debug, Default, Deserialize)]
@@ -66,6 +88,12 @@ pub struct Rules {
     /// Names that are critical whenever they have a pending update.
     #[serde(default)]
     pub watchlist: Vec<Watch>,
+    /// An update pending longer than this is critical.
+    #[serde(default, deserialize_with = "crate::config::optional_duration")]
+    pub pending_longer_than: Option<Duration>,
+    /// A reboot needed for longer than this is critical.
+    #[serde(default, deserialize_with = "crate::config::optional_duration")]
+    pub reboot_pending_longer_than: Option<Duration>,
 }
 
 /// One watchlist entry, parsed and ready to match.
@@ -87,6 +115,10 @@ pub enum Reason {
     Source,
     /// It matched this watchlist entry (as written in the config).
     Watchlist(String),
+    /// It has been pending this long, past `pending_longer_than`.
+    Pending(Duration),
+    /// A reboot has been needed this long, past `reboot_pending_longer_than`.
+    RebootPending(Duration),
 }
 
 /// A cache entry with the rules applied: item severities are the effective
@@ -96,6 +128,11 @@ pub struct Evaluated {
     pub entry: CacheEntry,
     /// One per item of the entry's report, in order; empty for a failed check.
     pub reasons: Vec<Option<Reason>>,
+    /// Why the reboot this source needs is critical, if it is.
+    pub reboot: Option<Reason>,
+    /// How long each item has been pending, in the order of `reasons`, when
+    /// `pending_longer_than` is set and the item's first sighting is known.
+    pub ages: Vec<Option<Duration>>,
 }
 
 impl Evaluated {
@@ -109,35 +146,66 @@ impl Evaluated {
     }
 }
 
-/// Apply the rules to entries read from the cache. A rule only ever raises
-/// an item to critical; one the source already marked keeps
-/// [`Reason::Source`] as its reason.
-pub fn evaluate(entries: Vec<CacheEntry>, rules: &Rules) -> Vec<Evaluated> {
+/// Apply the rules to entries read from the cache, with `seen` saying when
+/// each pending item and reboot was first seen and `now` the current time
+/// (seconds since the Unix epoch). A rule only ever raises an item to
+/// critical; one the source already marked keeps [`Reason::Source`] as its
+/// reason, and one on the watchlist keeps that.
+pub fn evaluate(entries: Vec<CacheEntry>, rules: &Rules, seen: &Seen, now: u64) -> Vec<Evaluated> {
+    let age =
+        |since: Option<u64>| since.map(|since| Duration::from_secs(now.saturating_sub(since)));
     entries
         .into_iter()
         .map(|mut entry| {
             let mut reasons = Vec::new();
+            let mut ages = Vec::new();
+            let mut reboot = None;
             if let Outcome::Ok { report } = &mut entry.outcome {
                 for item in &mut report.items {
+                    let pending = rules
+                        .pending_longer_than
+                        .and_then(|_| age(seen.item_since(&entry.source, &item.name)));
                     let reason = if item.severity == Severity::Critical {
                         Some(Reason::Source)
+                    } else if let Some(w) = rules.watching(&entry.source, &item.name) {
+                        Some(Reason::Watchlist(w.text.clone()))
                     } else {
-                        rules
-                            .watching(&entry.source, &item.name)
-                            .map(|w| Reason::Watchlist(w.text.clone()))
+                        match (pending, rules.pending_longer_than) {
+                            (Some(age), Some(limit)) if age > limit => Some(Reason::Pending(age)),
+                            _ => None,
+                        }
                     };
                     if reason.is_some() {
                         item.severity = Severity::Critical;
                     }
                     reasons.push(reason);
+                    ages.push(pending);
+                }
+                if report.reboot_required
+                    && let Some(limit) = rules.reboot_pending_longer_than
+                {
+                    reboot = age(seen.reboot_since(&entry.source))
+                        .filter(|&a| a > limit)
+                        .map(Reason::RebootPending);
                 }
             }
-            Evaluated { entry, reasons }
+            Evaluated {
+                entry,
+                reasons,
+                reboot,
+                ages,
+            }
         })
         .collect()
 }
 
 impl Rules {
+    /// Whether a rule needs to know when items were first seen, so readers
+    /// can skip loading that record when none does.
+    pub fn need_ages(&self) -> bool {
+        self.pending_longer_than.is_some() || self.reboot_pending_longer_than.is_some()
+    }
+
     /// The first watchlist entry that covers this item, if any.
     fn watching(&self, source: &str, name: &str) -> Option<&Watch> {
         if self.watchlist.is_empty() {
@@ -195,8 +263,32 @@ impl fmt::Display for Reason {
         match self {
             Reason::Source => f.write_str("marked by the source"),
             Reason::Watchlist(text) => write!(f, "watchlist {text:?}"),
+            Reason::Pending(age) => write!(f, "pending {}", long_age(*age)),
+            Reason::RebootPending(age) => write!(f, "reboot pending {}", long_age(*age)),
         }
     }
+}
+
+/// How the reboot a source needs is shown once a rule made it critical:
+/// "reboot needed (critical: pending 5 days)".
+pub fn critical_reboot(reason: &Reason) -> String {
+    match reason {
+        Reason::RebootPending(age) => {
+            format!("reboot needed (critical: pending {})", long_age(*age))
+        }
+        other => format!("reboot needed (critical: {other})"),
+    }
+}
+
+/// "21 days", "1 day", "5 hours", "40 minutes": the largest whole unit.
+pub fn long_age(age: Duration) -> String {
+    let secs = age.as_secs();
+    let (n, unit) = match secs {
+        86_400.. => (secs / 86_400, "day"),
+        3600.. => (secs / 3600, "hour"),
+        _ => (secs / 60, "minute"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 fn is_source_id(text: &str) -> bool {
@@ -357,7 +449,13 @@ mod tests {
     fn rules(entries: &[&str]) -> Rules {
         Rules {
             watchlist: entries.iter().map(|e| Watch::parse(e).unwrap()).collect(),
+            ..Rules::default()
         }
+    }
+
+    /// Evaluate with nothing known about when items were first seen.
+    fn eval(entries: Vec<CacheEntry>, rules: &Rules) -> Vec<Evaluated> {
+        evaluate(entries, rules, &Seen::default(), 0)
     }
 
     fn item(name: &str, severity: Severity) -> Item {
@@ -403,7 +501,7 @@ mod tests {
             ),
             entry("apt", vec![item("openssl", Severity::Critical)]),
         ];
-        let out = evaluate(entries, &rules(&["*firefox*", "openssl*"]));
+        let out = eval(entries, &rules(&["*firefox*", "openssl*"]));
         assert_eq!(
             verdicts(&out[0]),
             vec![
@@ -428,7 +526,7 @@ mod tests {
             entry("brew", vec![item("git", Severity::Normal)]),
             entry("apt", vec![item("git", Severity::Normal)]),
         ];
-        let out = evaluate(entries, &rules(&["brew:git"]));
+        let out = eval(entries, &rules(&["brew:git"]));
         assert_eq!(out[0].entry_severities(), vec![Severity::Critical]);
         assert_eq!(out[1].entry_severities(), vec![Severity::Normal]);
     }
@@ -442,7 +540,7 @@ mod tests {
                 item("Touchpad", Severity::Normal),
             ],
         )];
-        let out = evaluate(entries.clone(), &Rules::default());
+        let out = eval(entries.clone(), &Rules::default());
         assert_eq!(out[0].entry, entries[0]);
         assert_eq!(out[0].reasons, vec![Some(Reason::Source), None]);
     }
@@ -457,7 +555,7 @@ mod tests {
                 message: "x".into(),
             },
         };
-        let out = evaluate(vec![failed], &rules(&["*"]));
+        let out = eval(vec![failed], &rules(&["*"]));
         assert_eq!(out[0].items().count(), 0);
     }
 
@@ -465,6 +563,164 @@ mod tests {
         fn entry_severities(&self) -> Vec<Severity> {
             self.items().map(|(i, _)| i.severity).collect()
         }
+    }
+
+    const DAY: u64 = 86_400;
+
+    /// A record where each name of each entry was first seen at `since`
+    /// (seconds before `now`), and each reboot likewise.
+    fn seen_at(entries: &[CacheEntry], since: u64, boot: Option<&str>) -> Seen {
+        let mut seen = Seen::default();
+        for entry in entries {
+            if let Outcome::Ok { report } = &entry.outcome {
+                seen.observe(&entry.source, report, since, boot);
+            }
+        }
+        seen
+    }
+
+    fn age_rules(pending: Option<u64>, reboot: Option<u64>) -> Rules {
+        Rules {
+            pending_longer_than: pending.map(|d| Duration::from_secs(d * DAY)),
+            reboot_pending_longer_than: reboot.map(|d| Duration::from_secs(d * DAY)),
+            ..Rules::default()
+        }
+    }
+
+    #[test]
+    fn items_pending_too_long_are_critical() {
+        let old = item("org.example.Old", Severity::Normal);
+        let new = item("org.example.New", Severity::Normal);
+        let entries = vec![entry("flatpak", vec![old.clone(), new])];
+        let Outcome::Ok { report } = &entries[0].outcome else {
+            unreachable!()
+        };
+        let now = 1_000 + 21 * DAY;
+        let mut seen = Seen::default();
+        let first = Report {
+            items: vec![old],
+            ..Report::default()
+        };
+        seen.observe("flatpak", &first, 1_000, None);
+        seen.observe("flatpak", report, now - DAY, None);
+        let out = evaluate(entries.clone(), &age_rules(Some(14), None), &seen, now);
+        assert_eq!(
+            verdicts(&out[0]),
+            vec![
+                (
+                    "org.example.Old".into(),
+                    Severity::Critical,
+                    Some(Reason::Pending(Duration::from_secs(21 * DAY)))
+                ),
+                ("org.example.New".into(), Severity::Normal, None),
+            ]
+        );
+        assert_eq!(
+            out[0].ages,
+            vec![
+                Some(Duration::from_secs(21 * DAY)),
+                Some(Duration::from_secs(DAY))
+            ]
+        );
+        // Exactly at the limit is not past it.
+        let out = evaluate(entries.clone(), &age_rules(Some(21), None), &seen, now);
+        assert_eq!(out[0].reasons, vec![None, None]);
+        // Off unless configured, and then no ages are looked up.
+        let out = evaluate(entries, &Rules::default(), &seen, now);
+        assert_eq!(out[0].reasons, vec![None, None]);
+        assert_eq!(out[0].ages, vec![None, None]);
+    }
+
+    #[test]
+    fn earlier_reasons_win_over_age() {
+        let entries = vec![entry(
+            "apt",
+            vec![
+                item("openssl", Severity::Critical),
+                item("git", Severity::Normal),
+                item("unknown", Severity::Normal),
+            ],
+        )];
+        let mut seen = seen_at(&entries, 0, None);
+        // An item the record has never seen has no age, so is not critical.
+        seen.observe(
+            "apt",
+            &Report {
+                items: vec![
+                    item("openssl", Severity::Normal),
+                    item("git", Severity::Normal),
+                ],
+                ..Report::default()
+            },
+            0,
+            None,
+        );
+        let rules = Rules {
+            watchlist: vec![Watch::parse("git").unwrap()],
+            ..age_rules(Some(1), None)
+        };
+        let out = evaluate(entries, &rules, &seen, 30 * DAY);
+        assert_eq!(
+            out[0].reasons,
+            vec![
+                Some(Reason::Source),
+                Some(Reason::Watchlist("git".into())),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn reboots_pending_too_long_are_critical() {
+        let mut image = entry("image", Vec::new());
+        if let Outcome::Ok { report } = &mut image.outcome {
+            report.reboot_required = true;
+        }
+        let entries = vec![image, entry("brew", vec![item("git", Severity::Normal)])];
+        let seen = seen_at(&entries, 0, Some("boot"));
+        let now = 5 * DAY;
+        let out = evaluate(entries.clone(), &age_rules(None, Some(3)), &seen, now);
+        assert_eq!(
+            out[0].reboot,
+            Some(Reason::RebootPending(Duration::from_secs(5 * DAY)))
+        );
+        // A source not needing a reboot never has a critical one.
+        assert_eq!(out[1].reboot, None);
+        assert_eq!(out[1].reasons, vec![None]);
+        let out = evaluate(entries.clone(), &age_rules(None, Some(6)), &seen, now);
+        assert_eq!(out[0].reboot, None);
+        let out = evaluate(entries, &age_rules(Some(1), None), &seen, now);
+        assert_eq!(out[0].reboot, None);
+    }
+
+    #[test]
+    fn a_clock_in_the_future_is_not_old() {
+        let entries = vec![entry("brew", vec![item("git", Severity::Normal)])];
+        let seen = seen_at(&entries, 10 * DAY, None);
+        let out = evaluate(entries, &age_rules(Some(1), None), &seen, DAY);
+        assert_eq!(out[0].reasons, vec![None]);
+        assert_eq!(out[0].ages, vec![Some(Duration::ZERO)]);
+    }
+
+    #[test]
+    fn ages_read_naturally() {
+        for (secs, text) in [
+            (0, "0 minutes"),
+            (60, "1 minute"),
+            (3 * 3600, "3 hours"),
+            (DAY, "1 day"),
+            (21 * DAY + 3600, "21 days"),
+        ] {
+            assert_eq!(long_age(Duration::from_secs(secs)), text);
+        }
+        assert_eq!(
+            Reason::Pending(Duration::from_secs(21 * DAY)).to_string(),
+            "pending 21 days"
+        );
+        assert_eq!(
+            Reason::RebootPending(Duration::from_secs(5 * DAY)).to_string(),
+            "reboot pending 5 days"
+        );
     }
 
     #[test]
