@@ -201,6 +201,7 @@ interval = "1d"    # the default for firmware
 # Some sources have options of their own.
 [sources.brew]
 update_first = true          # run `brew update` before `brew outdated` (default true)
+check_vulnerabilities = true # mark formulae `brew vulns` reports as vulnerable critical (default true)
 
 [sources.dnf]
 force_on_image_based = false # check dnf even on an image-based system (default false)
@@ -223,7 +224,7 @@ takes effect at the next refresh.
 | Source | Used when | What it runs | Critical when | Apply hint |
 |---|---|---|---|---|
 | `flatpak` | `flatpak` is on PATH | `flatpak remote-ls --updates` and `flatpak list`, for the user and system installations | only by [rules](#what-counts-as-critical) | `flatpak update` |
-| `brew` | `brew` is on PATH | `brew update --quiet` (unless `update_first = false`), then `brew outdated --json=v2` | only by rules | `brew upgrade` |
+| `brew` | `brew` is on PATH | `brew update --quiet` (unless `update_first = false`), then `brew outdated --json=v2`, then `brew vulns --json` for the outdated formulae (unless `check_vulnerabilities = false`) | the formula has an open vulnerability in OSV.dev, as Homebrew 7.0.10 or later reports it | `brew upgrade` |
 | `image` | the system boots from an ostree image (`/run/ostree-booted` exists) and `rpm-ostree` is on PATH | `rpm-ostree status --json` | the staged image carries an Important or Critical security advisory | `systemctl reboot` |
 | `fwupd` | `fwupdmgr` is on PATH | `fwupdmgr get-updates --json` and `fwupdmgr get-devices --json` | the release's urgency is high or critical | `fwupdmgr update` |
 | `apt` | `apt-get` is on PATH | `apt-get -s --with-new-pkgs upgrade`: a simulation against the lists already fetched | the new version comes from a `-security` suite | `sudo apt upgrade` |
@@ -231,6 +232,14 @@ takes effect at the next refresh.
 
 Notes:
 
+- `brew` asks Homebrew's own vulnerability scanner (`brew vulns`, the same
+  check behind `brew outdated --vulnerable`) about outdated formulae only,
+  and only when there are some. It queries OSV.dev, which adds about two
+  seconds to the check. The item says why, e.g.
+  `(formula, vulnerable: CVE-2026-137992 (high), +5 more)`. Formulae brew
+  cannot scan (no supported source URL, or installed without an SBOM) and
+  casks are never marked. With an older brew, or when the scan fails (for
+  example offline), the check reports as it did before, with no error.
 - `image` reports a new image once it has been downloaded and staged, by
   `rpm-ostree upgrade` or the system's automatic updates. It then says
   "reboot needed".
@@ -359,8 +368,9 @@ rm ~/.local/bin/tazaa     # or: cargo uninstall tazaa
 - The shell hook is for bash only (`tazaa init bash`).
 - `image` reports what rpm-ostree has staged. It does not look for newer
   images that have not been downloaded yet.
-- Flatpak and Homebrew publish no security metadata, so their updates are
-  critical only when a watchlist entry or an age rule applies to them.
+- Flatpak publishes no security metadata, and Homebrew only for formulae
+  (with Homebrew 7.0.10 or later), so other updates from them are critical
+  only when a watchlist entry or an age rule applies to them.
 - The background refresh needs a systemd user manager. Without one, refreshes
   happen only through the stale kick or when you run `tazaa refresh`.
 

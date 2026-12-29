@@ -1,0 +1,60 @@
+{
+  "formulae": [
+    {
+      "name": "expat",
+      "installed_versions": [
+        "2.11.0"
+      ],
+      "current_version": "2.11.1",
+      "pinned": false,
+      "pinned_version": null
+    },
+    {
+      "name": "libssh2",
+      "installed_versions": [
+        "1.11.1_7"
+      ],
+      "current_version": "1.11.1_8",
+      "pinned": false,
+      "pinned_version": null
+    },
+    {
+      "name": "ncurses",
+      "installed_versions": [
+        "6.6"
+      ],
+      "current_version": "6.6_1",
+      "pinned": false,
+      "pinned_version": null
+    },
+    {
+      "name": "openssl@4",
+      "installed_versions": [
+        "4.1.1"
+      ],
+      "current_version": "4.1.2",
+      "pinned": true,
+      "pinned_version": "4.1.1"
+    },
+    {
+      "name": "sqlite",
+      "installed_versions": [
+        "3.55.0"
+      ],
+      "current_version": "3.55.1",
+      "pinned": false,
+      "pinned_version": null
+    }
+  ],
+  "casks": [
+    {
+      "name": "font-fira-code",
+      "installed_versions": [
+        "6.2"
+      ],
+      "current_version": "6.3",
+      "pinned": false,
+      "pinned_version": null
+    }
+  ]
+}

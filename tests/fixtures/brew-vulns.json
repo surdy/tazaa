@@ -1,0 +1,232 @@
+{
+  "findings": [
+    {
+      "formula": "expat",
+      "version": "2.11.0",
+      "tag": "R_2_11_0",
+      "repo_url": "https://github.com/libexpat/libexpat",
+      "vulnerabilities": [
+        {
+          "id": "CVE-2026-137951",
+          "severity": "MEDIUM",
+          "summary": "libexpat 2.6.0 through 2.11.0 Out-of-Bounds Read via storeSelfEntityValue",
+          "aliases": [],
+          "fixed_versions": []
+        },
+        {
+          "id": "CVE-2026-137992",
+          "severity": "HIGH",
+          "summary": "libexpat through 2.11.0 Denial of Service via defineAttribute Duplicate Declarations",
+          "aliases": [],
+          "fixed_versions": []
+        },
+        {
+          "id": "CVE-2026-139881",
+          "severity": "MEDIUM",
+          "summary": "libexpat 2.2.3 through 2.11.0 Insufficient Entropy via /dev/urandom Short Read",
+          "aliases": [],
+          "fixed_versions": []
+        },
+        {
+          "id": "CVE-2026-141595",
+          "severity": "HIGH",
+          "summary": "libexpat through 2.11.0 Denial of Service via storeAtts Default Attributes",
+          "aliases": [],
+          "fixed_versions": []
+        },
+        {
+          "id": "CVE-2026-141596",
+          "severity": "HIGH",
+          "summary": "libexpat through 2.11.0 NULL Pointer Dereference via Entity CDATA Suspension",
+          "aliases": [],
+          "fixed_versions": []
+        },
+        {
+          "id": "CVE-2026-154165",
+          "severity": "HIGH",
+          "summary": "libexpat through 2.11.0 Out-of-Bounds Write in doProlog via Shared DTD Scaffold",
+          "aliases": [],
+          "fixed_versions": []
+        }
+      ],
+      "patched": []
+    },
+    {
+      "formula": "openssl@4",
+      "version": "4.1.1",
+      "tag": "openssl-4.1.1",
+      "repo_url": "https://github.com/openssl/openssl",
+      "vulnerabilities": [
+        {
+          "id": "CVE-2026-121481",
+          "severity": "MEDIUM",
+          "summary": "Integer Overflow in EVP_EncodeBlock() with Very Large Input Lengths",
+          "aliases": [],
+          "fixed_versions": [
+            "8fd92fd0e4a3c35ba9f7de57e25de08c155c82f1",
+            "14ee9c797209474697061f0dc3018660ebac0ce2"
+          ]
+        },
+        {
+          "id": "CVE-2026-72896",
+          "severity": "UNKNOWN",
+          "summary": "Nonce Truncation in Provider CCM Ciphers After Post-Key Parameter Changes",
+          "aliases": [],
+          "fixed_versions": [
+            "21f73c3321fd4e0da4ee4110731b91771acd89e7",
+            "f1e717457f34cf7aabbb05dc47683dc45d6c7b77",
+            "9174ab1d126ac2b10b38c9ca825fa7330f4250f1"
+          ]
+        }
+      ],
+      "patched": []
+    },
+    {
+      "formula": "libssh2",
+      "version": "1.11.1",
+      "tag": "1.11.1",
+      "repo_url": "https://github.com/libssh2/libssh2",
+      "vulnerabilities": [
+        {
+          "id": "OSV-2025-433",
+          "severity": "UNKNOWN",
+          "summary": "Null-dereference READ in _libssh2_packet_add",
+          "aliases": [],
+          "fixed_versions": []
+        }
+      ],
+      "patched": [
+        {
+          "id": "CVE-2025-15661",
+          "severity": "HIGH",
+          "summary": "libssh2 - Heap Buffer Over-read via sftp_symlink() in sftp.c",
+          "aliases": [],
+          "fixed_versions": [
+            "2dae3024897e1898d389835151f4e9606227721d"
+          ]
+        },
+        {
+          "id": "CVE-2026-55199",
+          "severity": "HIGH",
+          "summary": "libssh2 - Pre-Authentication DoS via SSH_MSG_EXT_INFO Handler",
+          "aliases": [],
+          "fixed_versions": [
+            "17626857d20b3c9a1addfa45979dadcee1cd84a4"
+          ]
+        },
+        {
+          "id": "CVE-2026-55200",
+          "severity": "CRITICAL",
+          "summary": "libssh2 - Out-of-Bounds Write via Unchecked packet_length in transport.c",
+          "aliases": [],
+          "fixed_versions": [
+            "97acf3dfda80c91c3a8c9f2372546301d4a1a7a8"
+          ]
+        },
+        {
+          "id": "CVE-2026-58050",
+          "severity": "HIGH",
+          "summary": "libssh2 - Integer Overflow in publickey Subsystem Attribute Allocation",
+          "aliases": [],
+          "fixed_versions": []
+        },
+        {
+          "id": "CVE-2026-58051",
+          "severity": "HIGH",
+          "summary": "libssh2 - Free of Uninitialized Pointer in publickey List Cleanup",
+          "aliases": [],
+          "fixed_versions": []
+        },
+        {
+          "id": "CVE-2026-66032",
+          "severity": "HIGH",
+          "summary": "libssh2 Double-Free Heap Corruption via sftp_open()",
+          "aliases": [],
+          "fixed_versions": [
+            "5e4776146552d898b9c0e1b313cd093fa8dc92d0"
+          ]
+        },
+        {
+          "id": "CVE-2026-66033",
+          "severity": "HIGH",
+          "summary": "libssh2 Integer Underflow DoS via AES-GCM Cipher Negotiation",
+          "aliases": [],
+          "fixed_versions": [
+            "a2ed82d40964bbc0d64cd717aa0a5a892117d2e6"
+          ]
+        },
+        {
+          "id": "CVE-2026-66034",
+          "severity": "HIGH",
+          "summary": "libssh2 Heap Out-of-Bounds Read via publickey subsystem",
+          "aliases": [],
+          "fixed_versions": [
+            "a13bb6c773f0d55ad1628cede57e99803cd898d9"
+          ]
+        },
+        {
+          "id": "CVE-2026-66035",
+          "severity": "HIGH",
+          "summary": "libssh2 Heap Buffer Overflow via ETM Cipher Negotiation",
+          "aliases": [],
+          "fixed_versions": [
+            "42e33d81577ed4b95d4b4f6f845e5ee8efe5eeb4"
+          ]
+        },
+        {
+          "id": "CVE-2026-7598",
+          "severity": "MEDIUM",
+          "summary": "libssh2 userauth.c userauth_password integer overflow",
+          "aliases": [],
+          "fixed_versions": [
+            "256d04b60d80bf1190e96b0ad1e91b2174d744b1"
+          ]
+        },
+        {
+          "id": "OSV-2022-24",
+          "severity": "UNKNOWN",
+          "summary": "Null-dereference READ in session_startup",
+          "aliases": [],
+          "fixed_versions": [
+            "b89858b83d68d7e29e0c5b0bb803f8a68271710c"
+          ]
+        },
+        {
+          "id": "OSV-2024-847",
+          "severity": "UNKNOWN",
+          "summary": "Null-dereference READ in _libssh2_packet_add",
+          "aliases": [],
+          "fixed_versions": [
+            "b89858b83d68d7e29e0c5b0bb803f8a68271710c"
+          ]
+        },
+        {
+          "id": "OSV-2025-90",
+          "severity": "UNKNOWN",
+          "summary": "Null-dereference READ in ubsan_GetStackTrace",
+          "aliases": [],
+          "fixed_versions": [
+            "631e2f82a32ef016299ebb1af66efeae0161f68e"
+          ]
+        },
+        {
+          "id": "OSV-2025-92",
+          "severity": "UNKNOWN",
+          "summary": "Null-dereference READ in session_startup",
+          "aliases": [],
+          "fixed_versions": [
+            "631e2f82a32ef016299ebb1af66efeae0161f68e"
+          ]
+        }
+      ]
+    }
+  ],
+  "skipped_formulae": [
+    "ncurses",
+    "sqlite"
+  ],
+  "checked": 3,
+  "complete": false,
+  "outdated_without_sbom": [],
+  "unscanned_formulae": {}
+}

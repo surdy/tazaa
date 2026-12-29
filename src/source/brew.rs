@@ -1,9 +1,20 @@
 //! Homebrew formulae and casks.
+//!
+//! Homebrew 7.0.10 and later can say which installed formulae have open
+//! vulnerabilities in OSV.dev (`brew vulns`, also behind
+//! `brew outdated --vulnerable`). Outdated formulae it reports are marked
+//! critical. `brew outdated --vulnerable` itself is not used: it refuses to
+//! answer at all when any outdated formula cannot be scanned (formulae
+//! without a supported source URL, such as `ncurses` or `sqlite`, are common),
+//! whereas `brew vulns --json` reports what it could scan and lists the rest.
+//! Older brews have no `vulns` command, or print a JSON shape that does not
+//! list `outdated_without_sbom`; either way the check silently reports what
+//! it did before.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::{Source, find_program, run_with_env};
+use super::{Source, find_program, run_allowing_with_env, run_with_env};
 use crate::report::{Item, Report, Severity};
 
 /// Options come from `[sources.brew]` in the config file.
@@ -15,11 +26,18 @@ pub struct Brew {
     /// answer is only as fresh as the last update the user (or something
     /// else) ran.
     pub update_first: bool,
+    /// Ask `brew vulns` which outdated formulae have open vulnerabilities
+    /// and mark those critical. It is only run when a formula is outdated,
+    /// and queries OSV.dev, which took about 2 s for a handful of formulae.
+    pub check_vulnerabilities: bool,
 }
 
 impl Default for Brew {
     fn default() -> Self {
-        Self { update_first: true }
+        Self {
+            update_first: true,
+            check_vulnerabilities: true,
+        }
     }
 }
 
@@ -44,7 +62,12 @@ impl Source for Brew {
     }
 
     fn check(&self) -> Result<Report> {
-        self.check_with(|args| run_with_env("brew", args, &QUIET))
+        self.check_with(|args| match args[0] {
+            // `brew vulns` exits 1 whenever it finds something; its JSON is
+            // on stdout either way.
+            "vulns" => run_allowing_with_env("brew", args, &QUIET, &[1]).map(|f| f.stdout),
+            _ => run_with_env("brew", args, &QUIET),
+        })
     }
 }
 
@@ -61,8 +84,12 @@ impl Brew {
             }
         }
         let json = brew(&["outdated", "--json=v2"])?;
+        let mut items = parse(&json)?;
+        if self.check_vulnerabilities {
+            mark_vulnerable(&mut items, &mut brew);
+        }
         Ok(Report {
-            items: parse(&json)?,
+            items,
             reboot_required: false,
             apply_hint: Some("brew upgrade".into()),
             notes,
@@ -115,6 +142,108 @@ fn item(kind: &str, entry: Entry) -> Item {
         available: entry.current_version.filter(|v| !v.is_empty()),
         severity: Severity::Normal,
         detail: Some(detail),
+    }
+}
+
+/// Mark the outdated formulae `brew vulns` reports as vulnerable. Any
+/// failure (a brew without `vulns`, no network, a formula it cannot
+/// resolve) leaves the items as they were: the signal is a bonus, and the
+/// list of updates is still right without it.
+fn mark_vulnerable(items: &mut [Item], brew: &mut impl FnMut(&[&str]) -> Result<String>) {
+    let formulae: Vec<&str> = items
+        .iter()
+        .filter(|i| i.detail.as_deref().is_some_and(is_formula))
+        .map(|i| i.name.as_str())
+        .collect();
+    if formulae.is_empty() {
+        return;
+    }
+    let args: Vec<&str> = ["vulns", "--json"].into_iter().chain(formulae).collect();
+    let Some(found) = brew(&args).ok().and_then(|json| vulnerable(&json)) else {
+        return;
+    };
+    for item in items {
+        let Some(why) = found.get(&item.name) else {
+            continue;
+        };
+        if !item.detail.as_deref().is_some_and(is_formula) {
+            continue;
+        }
+        item.severity = Severity::Critical;
+        let detail = item.detail.take().unwrap_or_default();
+        item.detail = Some(format!("{detail}, {why}"));
+    }
+}
+
+fn is_formula(detail: &str) -> bool {
+    detail == "formula" || detail.starts_with("formula,")
+}
+
+/// `brew vulns --json` from Homebrew 7.0.10 on.
+#[derive(Deserialize)]
+struct Vulns {
+    findings: Vec<Finding>,
+    /// Outdated formulae installed without an SBOM. Brew can only scan the
+    /// version the current formula would install for these, so a finding
+    /// says nothing about what is installed. Required: brews before 7.0.10
+    /// do not list them, and their findings cannot be told apart.
+    outdated_without_sbom: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Finding {
+    formula: String,
+    /// Open vulnerabilities; ones a formula patch resolves are listed
+    /// separately (`patched`) and ignored here, as brew does.
+    #[serde(default)]
+    vulnerabilities: Vec<Vulnerability>,
+}
+
+#[derive(Deserialize)]
+struct Vulnerability {
+    id: String,
+    severity: Option<String>,
+}
+
+/// Formula name -> why it is critical, e.g. "vulnerable: CVE-2026-1 (high),
+/// +2 more", naming the most severe vulnerability. `None` when the output is
+/// not the shape this expects.
+fn vulnerable(json: &str) -> Option<std::collections::HashMap<String, String>> {
+    let vulns: Vulns = serde_json::from_str(json).ok()?;
+    Some(
+        vulns
+            .findings
+            .into_iter()
+            .filter(|f| !vulns.outdated_without_sbom.contains(&f.formula))
+            .filter_map(|f| {
+                let worst = f
+                    .vulnerabilities
+                    .iter()
+                    .enumerate()
+                    // Earliest of the most severe, so ties keep brew's order.
+                    .max_by_key(|(i, v)| (rank(v.severity.as_deref()), std::cmp::Reverse(*i)))?
+                    .1;
+                let mut why = format!("vulnerable: {}", worst.id);
+                if let Some(severity) = worst.severity.as_deref().filter(|s| rank(Some(s)) > 0) {
+                    why.push_str(&format!(" ({})", severity.to_ascii_lowercase()));
+                }
+                if f.vulnerabilities.len() > 1 {
+                    why.push_str(&format!(", +{} more", f.vulnerabilities.len() - 1));
+                }
+                Some((f.formula, why))
+            })
+            .collect(),
+    )
+}
+
+/// Brew's severities, worst highest; "UNKNOWN" and anything new rank 0.
+fn rank(severity: Option<&str>) -> u8 {
+    match severity.map(str::to_ascii_uppercase).as_deref() {
+        Some("CRITICAL") => 4,
+        Some("HIGH") => 3,
+        Some("MEDIUM") => 2,
+        Some("LOW") => 1,
+        _ => 0,
     }
 }
 
@@ -196,7 +325,14 @@ mod tests {
     #[test]
     fn updates_metadata_first_by_default() {
         let (seen, report) = commands(&Brew::default(), Ok(String::new()));
-        assert_eq!(seen, ["update --quiet", "outdated --json=v2"]);
+        assert_eq!(
+            seen,
+            [
+                "update --quiet",
+                "outdated --json=v2",
+                "vulns --json gh node python@3.13 someone/tap/tool"
+            ]
+        );
         assert_eq!(report.items.len(), 5);
         assert_eq!(report.apply_hint.as_deref(), Some("brew upgrade"));
         assert!(report.notes.is_empty());
@@ -206,9 +342,132 @@ mod tests {
     fn switch_off_skips_brew_update() {
         let brew = Brew {
             update_first: false,
+            ..Brew::default()
         };
         let (seen, _) = commands(&brew, Ok(String::new()));
-        assert_eq!(seen, ["outdated --json=v2"]);
+        assert_eq!(seen[0], "outdated --json=v2");
+    }
+
+    const VULNERABLE: &str = include_str!("../../tests/fixtures/brew-outdated-vulnerable.json");
+    const VULNS: &str = include_str!("../../tests/fixtures/brew-vulns.json");
+
+    /// A check where `outdated` answers `outdated` and `vulns` answers
+    /// `vulns`, returning the commands issued and the items found.
+    fn vulns_check(brew: &Brew, outdated: &str, vulns: Result<String>) -> (Vec<String>, Vec<Item>) {
+        let mut seen = Vec::new();
+        let mut vulns = Some(vulns);
+        let report = brew
+            .check_with(|args| {
+                seen.push(args.join(" "));
+                match args[0] {
+                    "outdated" => Ok(outdated.to_string()),
+                    "vulns" => vulns.take().unwrap(),
+                    _ => Ok(String::new()),
+                }
+            })
+            .unwrap();
+        (seen, report.items)
+    }
+
+    fn critical(items: &[Item]) -> Vec<(&str, &str)> {
+        items
+            .iter()
+            .filter(|i| i.severity == Severity::Critical)
+            .map(|i| (i.name.as_str(), i.detail.as_deref().unwrap_or("")))
+            .collect()
+    }
+
+    #[test]
+    fn vulnerable_formulae_are_critical_with_the_worst_advisory() {
+        let (seen, items) = vulns_check(&Brew::default(), VULNERABLE, Ok(VULNS.into()));
+        assert_eq!(
+            seen.last().unwrap(),
+            "vulns --json expat libssh2 ncurses openssl@4 sqlite"
+        );
+        assert_eq!(
+            critical(&items),
+            [
+                (
+                    "expat",
+                    "formula, vulnerable: CVE-2026-137992 (high), +5 more"
+                ),
+                ("libssh2", "formula, vulnerable: OSV-2025-433"),
+                (
+                    "openssl@4",
+                    "formula, pinned at 4.1.1, vulnerable: CVE-2026-121481 (medium), +1 more"
+                ),
+            ]
+        );
+        // Unscannable formulae (brew's `skipped_formulae`) and casks stay normal.
+        assert_eq!(items.len(), 6);
+    }
+
+    #[test]
+    fn findings_for_formulae_without_an_sbom_are_ignored() {
+        let json = r#"{"findings": [
+            {"formula": "expat", "vulnerabilities": [{"id": "CVE-1", "severity": "HIGH"}]},
+            {"formula": "sqlite", "vulnerabilities": [{"id": "CVE-2", "severity": "LOW"}]}],
+            "outdated_without_sbom": ["expat"]}"#;
+        let (_, items) = vulns_check(&Brew::default(), VULNERABLE, Ok(json.into()));
+        assert_eq!(
+            critical(&items),
+            [("sqlite", "formula, vulnerable: CVE-2 (low)")]
+        );
+    }
+
+    #[test]
+    fn a_finding_with_only_patched_vulnerabilities_is_not_critical() {
+        let json = r#"{"findings": [{"formula": "expat", "vulnerabilities": [],
+            "patched": [{"id": "CVE-1", "severity": "HIGH"}]}], "outdated_without_sbom": []}"#;
+        let (_, items) = vulns_check(&Brew::default(), VULNERABLE, Ok(json.into()));
+        assert!(critical(&items).is_empty());
+    }
+
+    #[test]
+    fn a_cask_sharing_a_vulnerable_formulas_name_stays_normal() {
+        let outdated = r#"{"formulae": [{"name": "sqlite"}], "casks": [{"name": "expat"}]}"#;
+        let (seen, items) = vulns_check(&Brew::default(), outdated, Ok(VULNS.into()));
+        assert_eq!(seen.last().unwrap(), "vulns --json sqlite");
+        assert!(critical(&items).is_empty());
+    }
+
+    #[test]
+    fn nothing_outdated_skips_brew_vulns() {
+        let outdated = r#"{"formulae": [], "casks": [{"name": "font-fira-code"}]}"#;
+        let (seen, _) = vulns_check(&Brew::default(), outdated, Ok(VULNS.into()));
+        assert_eq!(seen, ["update --quiet", "outdated --json=v2"]);
+    }
+
+    #[test]
+    fn older_or_failing_brew_behaves_as_before() {
+        let before = parse(VULNERABLE).unwrap();
+        // No `vulns` command (before 6.0.11), the bare array of 6.0.11 to
+        // 6.0.18, the object without `outdated_without_sbom` up to 7.0.9,
+        // and a failed run (offline: empty stdout).
+        let answers = [
+            Err(anyhow::anyhow!("Unknown command: brew vulns")),
+            Ok(r#"[{"formula": "expat", "vulnerabilities": [{"id": "CVE-1"}]}]"#.into()),
+            Ok(
+                r#"{"findings": [{"formula": "expat", "vulnerabilities": [{"id": "CVE-1"}]}]}"#
+                    .into(),
+            ),
+            Ok(String::new()),
+        ];
+        for answer in answers {
+            let (_, items) = vulns_check(&Brew::default(), VULNERABLE, answer);
+            assert_eq!(items, before);
+        }
+    }
+
+    #[test]
+    fn switch_off_skips_brew_vulns() {
+        let brew = Brew {
+            check_vulnerabilities: false,
+            ..Brew::default()
+        };
+        let (seen, items) = vulns_check(&brew, VULNERABLE, Ok(VULNS.into()));
+        assert_eq!(seen, ["update --quiet", "outdated --json=v2"]);
+        assert!(critical(&items).is_empty());
     }
 
     #[test]

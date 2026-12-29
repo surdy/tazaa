@@ -115,6 +115,16 @@ pub(crate) fn run_allowing(program: &str, args: &[&str], ok: &[i32]) -> Result<F
     execute(program, args, &[], ok)
 }
 
+/// [`run_allowing`], with extra environment variables set for the child.
+pub(crate) fn run_allowing_with_env(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    ok: &[i32],
+) -> Result<Finished> {
+    execute(program, args, env, ok)
+}
+
 /// [`run_allowing`] for callers that only need the exit code and stdout.
 pub(crate) fn run_accepting(program: &str, args: &[&str], ok: &[i32]) -> Result<(i32, String)> {
     run_allowing(program, args, ok).map(|finished| (finished.code, finished.stdout))
