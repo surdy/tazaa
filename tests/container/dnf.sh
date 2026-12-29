@@ -68,7 +68,7 @@ for image in "${images[@]}"; do
     trap '"$engine" rm -f "$name" >/dev/null 2>&1 || true' EXIT
     facts=$("$engine" exec "$name" bash -c "$setup")
     refresh_status=0
-    "$engine" exec -u tester -w /home/tester "$name" tazaa refresh || refresh_status=$?
+    "$engine" exec -u tester -w /home/tester "$name" tazaa refresh --force || refresh_status=$?
     status=$("$engine" exec -u tester -w /home/tester "$name" tazaa status)
     cache=$("$engine" exec -u tester -w /home/tester "$name" cat /home/tester/.cache/tazaa/dnf.json || true)
     "$engine" rm -f "$name" >/dev/null 2>&1 || true

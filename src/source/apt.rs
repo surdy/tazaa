@@ -372,9 +372,10 @@ mod tests {
         )
         .unwrap();
         let stamp = dir.join("stamp");
-        let now = SystemTime::now();
         // Lists directory was just written; an old stamp does not make it stale.
         fs::write(&stamp, "").unwrap();
+        // Taken after the last write into the directory, which bumps its mtime.
+        let now = SystemTime::now();
         fs::File::options()
             .write(true)
             .open(&stamp)
