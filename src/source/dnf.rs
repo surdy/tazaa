@@ -5,6 +5,10 @@
 //! the system is updated as a whole image and `dnf check-upgrade` describes a
 //! package set nobody will ever install, so the source stays out of the way
 //! unless forced.
+//!
+//! "Reboot needed" means installed updates are waiting for a reboot, which
+//! dnf's own `needs-restarting` check reports; a pending kernel upgrade only
+//! says in its detail that it will need one.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -12,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::{Source, find_program, is_image_based, run, run_accepting};
+use super::{Source, find_program, is_image_based, run, run_accepting, run_allowing};
 use crate::report::{Item, Report, Severity};
 
 /// Options come from `[sources.dnf]` in the config file.
@@ -26,6 +30,11 @@ pub struct Dnf {
 
 /// Packages whose upgrade only takes effect after a reboot.
 const KERNEL_PACKAGES: [&str; 2] = ["kernel", "kernel-core"];
+
+/// `needs-restarting` exits 1 when a reboot is required and 0 when not; 1
+/// is also dnf4's exit code for an unknown command (plugin not installed),
+/// so the output decides, not the code alone.
+const NEEDS_RESTARTING_OK: [i32; 2] = [0, 1];
 
 /// `dnf check-upgrade` exits 100 when upgrades are pending and 0 when not.
 const CHECK_UPGRADE_OK: [i32; 2] = [0, 100];
@@ -79,8 +88,50 @@ impl Source for Dnf {
             }
         };
         let installed = installed_versions(&upgrades)?;
-        Ok(report(&upgrades, &advisories, &installed))
+        let mut report = report(&upgrades, &advisories, &installed);
+        if let Some(packages) = reboot_pending(generation) {
+            report.reboot_required = true;
+            if !packages.is_empty() {
+                report
+                    .notes
+                    .push(format!("updated since boot: {}", packages.join(", ")));
+            }
+        }
+        Ok(report)
     }
+}
+
+/// Ask dnf whether core packages (kernel, glibc, systemd, ...) were updated
+/// since boot, and which. dnf4 needs `-r` (from dnf-plugins-core); dnf5 has
+/// the command built in, where plain `needs-restarting` is the reboot hint
+/// and `-r` is a no-op only some releases accept. `None` when no reboot is
+/// pending or the check is unavailable or failed: a missing plugin must not
+/// fail the source or claim a reboot.
+fn reboot_pending(generation: Generation) -> Option<Vec<String>> {
+    let (program, args): (&str, &[&str]) = match generation {
+        Generation::Dnf5 => ("dnf5", &["needs-restarting"]),
+        Generation::Dnf4 => ("dnf", &["needs-restarting", "-r"]),
+    };
+    let finished = run_allowing(program, args, &NEEDS_RESTARTING_OK).ok()?;
+    parse_needs_restarting(finished.code, &finished.stdout)
+}
+
+/// The reboot hint of `needs-restarting` (identical text on dnf4 and dnf5):
+/// exit 1 with "Reboot is required", listing the updated core packages as
+/// `  * name` lines. Anything else (exit 0, or exit 1 with "No such command")
+/// is no reboot.
+fn parse_needs_restarting(code: i32, stdout: &str) -> Option<Vec<String>> {
+    if code != 1 || !stdout.contains("Reboot is required") {
+        return None;
+    }
+    Some(
+        stdout
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("* "))
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect(),
+    )
 }
 
 /// Prefer dnf5's JSON; fall back to its text output on releases whose
@@ -531,6 +582,9 @@ fn report(
             if let Some(a) = advisory {
                 detail.push(format!("{} {}", a.severity.to_ascii_lowercase(), a.id));
             }
+            if KERNEL_PACKAGES.contains(&u.name.as_str()) {
+                detail.push("reboots to apply".to_string());
+            }
             Item {
                 name: u.name.clone(),
                 current: installed
@@ -549,9 +603,9 @@ fn report(
         .collect();
     Report {
         items,
-        reboot_required: upgrades
-            .iter()
-            .any(|u| KERNEL_PACKAGES.contains(&u.name.as_str())),
+        // Set by the caller from `needs-restarting`: pending upgrades are
+        // not installed yet, so they never need a reboot by themselves.
+        reboot_required: false,
         apply_hint: Some("sudo dnf upgrade".into()),
         notes: Vec::new(),
     }
@@ -734,7 +788,8 @@ mod tests {
         let installed = parse_rpm_query(RPM_QUERY);
         let report = report(&upgrades, &advisories, &installed);
 
-        assert!(report.reboot_required);
+        // A pending kernel is not installed yet: no reboot is waiting.
+        assert!(!report.reboot_required);
         assert_eq!(report.apply_hint.as_deref(), Some("sudo dnf upgrade"));
         let item = |name: &str, detail_prefix: &str| {
             report
@@ -750,12 +805,15 @@ mod tests {
         assert_eq!(kernel.severity, Severity::Critical);
         assert_eq!(kernel.current.as_deref(), Some("5.14.0-741.24.1.el9_9"));
         assert_eq!(kernel.available.as_deref(), Some("5.14.0-741.38.1.el9_9"));
+        let detail = kernel.detail.as_deref().unwrap();
+        assert!(detail.starts_with("critical RLSA-"), "{detail}");
+        assert!(detail.ends_with(", reboots to apply"), "{detail}");
         assert!(
-            kernel
+            !item("openssl-libs", "x86_64")
                 .detail
                 .as_deref()
                 .unwrap()
-                .starts_with("critical RLSA-")
+                .contains("reboot")
         );
 
         // Same name on two arches: one item each, told apart by arch.
@@ -794,7 +852,23 @@ mod tests {
                 ("zstd", Some("important FEDORA-2026-679c43d99e")),
             ]
         );
-        assert!(report.reboot_required);
+        assert!(!report.reboot_required);
+    }
+
+    #[test]
+    fn needs_restarting_reboot_hint() {
+        let clean = include_str!("../../tests/fixtures/dnf-needs-restarting-clean.txt");
+        let reboot = include_str!("../../tests/fixtures/dnf-needs-restarting-reboot.txt");
+        let missing = include_str!("../../tests/fixtures/dnf4-needs-restarting-missing.txt");
+        assert_eq!(parse_needs_restarting(0, clean), None);
+        assert_eq!(
+            parse_needs_restarting(1, reboot),
+            Some(vec!["glibc".to_string()])
+        );
+        // dnf4 without dnf-plugins-core also exits 1.
+        assert_eq!(parse_needs_restarting(1, missing), None);
+        assert_eq!(parse_needs_restarting(1, ""), None);
+        assert_eq!(parse_needs_restarting(0, reboot), None);
     }
 
     #[test]

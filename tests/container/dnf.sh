@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # End-to-end check of the dnf source against real dnf5 (Fedora) and dnf4
 # (Rocky Linux 9) in containers with known-outdated packages, run as an
-# unprivileged user. Takes no arguments. Needs cargo with the
+# unprivileged user. Also checks "reboot needed" both ways: a pending kernel
+# upgrade alone must not set it, and a core library installed after boot
+# must. needs-restarting takes the container's start (the start time of its
+# pid 1) as boot time, so restarting the container stands in for a reboot
+# and reinstalling glibc afterwards is a real "updated since boot". Takes no
+# arguments. Needs cargo with the
 # x86_64-unknown-linux-musl target, and podman or docker
 # (CONTAINER_ENGINE=docker).
 set -euo pipefail
@@ -56,38 +61,68 @@ if [ -n "$url" ]; then
     [ "$status" -ne 100 ] || echo "kernel" >&3
 fi
 useradd -m tester
+if ! command -v dnf5 >/dev/null; then
+    # Without dnf-plugins-core dnf4 has no needs-restarting: tazaa must still
+    # report upgrades and claim no reboot. The plugin is installed after.
+    status=0
+    dnf needs-restarting -r || status=$?
+    [ "$status" -eq 0 ] || echo "no-plugin" >&3
+fi
 pending_sec | grep -E "(Important|Critical)" | sed 's/^/critical /' >&3 || true
 SETUP
 )
 
+# Install dnf4's needs-restarting, as root (Fedora's dnf5 has it built in).
+plugin='command -v dnf5 >/dev/null || dnf -y -q install dnf-plugins-core >/dev/null'
+# A core library installed after boot, as root: what needs-restarting looks for.
+core_update='dnf -y -q reinstall glibc >/dev/null 2>&1 || dnf -y -q upgrade glibc >/dev/null'
+
 fail=0
+check() {
+    if eval "$2"; then
+        echo "  ok: $1"
+    else
+        echo "  FAIL: $1"
+        fail=1
+    fi
+}
 for image in "${images[@]}"; do
     echo "== $image"
     name="tazaa-dnf-test-$$-${RANDOM}"
-    "$engine" run -d --rm --name "$name" -v "$bin:/usr/local/bin/tazaa:ro,z" "$image" sleep 900 >/dev/null
+    # Not --rm: the container is restarted below.
+    "$engine" run -d --name "$name" -v "$bin:/usr/local/bin/tazaa:ro,z" "$image" sleep 900 >/dev/null
     trap '"$engine" rm -f "$name" >/dev/null 2>&1 || true' EXIT
-    facts=$("$engine" exec "$name" bash -c "$setup")
-    refresh_status=0
-    "$engine" exec -u tester -w /home/tester "$name" tazaa refresh --force || refresh_status=$?
-    status=$("$engine" exec -u tester -w /home/tester "$name" tazaa status)
-    cache=$("$engine" exec -u tester -w /home/tester "$name" cat /home/tester/.cache/tazaa/dnf.json || true)
-    "$engine" rm -f "$name" >/dev/null 2>&1 || true
-    echo "$status"
-
-    check() {
-        if eval "$2"; then
-            echo "  ok: $1"
-        else
-            echo "  FAIL: $1"
-            fail=1
-        fi
+    as_tester() { "$engine" exec -u tester -w /home/tester "$name" "$@"; }
+    refresh() {
+        refresh_status=0
+        as_tester tazaa refresh --force || refresh_status=$?
+        status=$(as_tester tazaa status)
+        echo "$status" | sed 's/^/    /'
     }
+    facts=$("$engine" exec "$name" bash -c "$setup")
+
+    if grep -q '^no-plugin$' <<<"$facts"; then
+        echo "-- dnf4 without needs-restarting"
+        refresh
+        check "refresh succeeded without needs-restarting" '[ "$refresh_status" -eq 0 ]'
+        check "upgrades still listed" 'grep -qE "^dnf: [0-9]+ updates?" <<<"$status"'
+        check "no reboot claimed" '! grep -q "^dnf: .*reboot needed" <<<"$status"'
+    fi
+
+    # Everything set up so far was installed "before boot".
+    "$engine" exec "$name" bash -c "$plugin"
+    "$engine" restart -t 0 "$name" >/dev/null
+
+    echo "-- pending upgrades, nothing installed since boot"
+    refresh
+    cache=$(as_tester cat /home/tester/.cache/tazaa/dnf.json || true)
     check "refresh succeeded" '[ "$refresh_status" -eq 0 ]'
     check "pending updates listed" 'grep -qE "^dnf: [0-9]+ updates?" <<<"$status"'
-    check "versions shown as current -> available" 'grep -qE "^  [^ ]+ +[^ ]+ -> [^ ]+" <<<"$status"'
+    check "versions shown as current -> available" 'grep -qE "^(  |! )[^ ]+ +[^ ]+ -> [^ ]+" <<<"$status"'
     check "apply hint" 'grep -q "apply: sudo dnf upgrade" <<<"$status"'
+    check "no reboot needed before anything is installed" '! grep -q "^dnf: .*reboot needed" <<<"$status"'
     if grep -q '^kernel$' <<<"$facts"; then
-        check "kernel upgrade sets reboot needed" 'grep -q "^dnf: .*reboot needed" <<<"$status"'
+        check "pending kernel says it reboots to apply" 'grep -qE "^(  |! )kernel-core .*reboots to apply" <<<"$status"'
     else
         echo "  skip: no older kernel-core in the repos"
     fi
@@ -103,5 +138,13 @@ for image in "${images[@]}"; do
     else
         echo "  skip: no Important/Critical advisory pending here; severity mapping is covered by fixture tests"
     fi
+
+    echo "-- glibc installed since boot"
+    "$engine" exec "$name" bash -c "$core_update"
+    refresh
+    check "refresh succeeded" '[ "$refresh_status" -eq 0 ]'
+    check "reboot needed once a core library is installed" 'grep -q "^dnf: .*reboot needed" <<<"$status"'
+    check "note names the updated package" 'grep -q "note: updated since boot: .*glibc" <<<"$status"'
+    "$engine" rm -f "$name" >/dev/null 2>&1 || true
 done
 exit "$fail"
