@@ -73,6 +73,9 @@ impl Run {
 
     /// A flatpak whose update listing never finishes: it starts a helper in
     /// its own process group, notes both pids and its signal mask, and waits.
+    /// The mask is read with builtins only: a shell that starts commands with
+    /// vfork (dash) blocks every signal while it does, and a `grep` it started
+    /// could read that instead.
     fn hanging_flatpak(&self) {
         self.sandbox.fake(
             "flatpak",
@@ -80,7 +83,9 @@ impl Run {
                 r#"case "$1 $2" in
   "remote-ls --system")
     /bin/sleep 300 &
-    /bin/grep SigBlk /proc/$$/status > "{mask}"
+    while read -r key value; do
+      case "$key" in SigBlk:) echo "$key $value" > "{mask}" ;; esac
+    done < /proc/$$/status
     echo "$$ $!" > "{pids}.tmp"; /bin/mv "{pids}.tmp" "{pids}"
     wait ;;
   "list --system") /bin/cat "{installed}" ;;
