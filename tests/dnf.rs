@@ -6,13 +6,7 @@
 
 mod common;
 
-use std::path::Path;
-
 use common::{Sandbox, fixture, stdout};
-
-fn image_based() -> bool {
-    Path::new("/run/ostree-booted").exists()
-}
 
 fn fake_rpm(sandbox: &Sandbox) {
     sandbox.fake(
@@ -39,20 +33,23 @@ esac"#,
     fake_rpm(sandbox);
 }
 
+/// This development host may itself be image-based, where dnf is switched
+/// off by default; force it on so these tests run the same everywhere.
+fn force_dnf(sandbox: &Sandbox) {
+    sandbox.config("[sources.dnf]\nforce_on_image_based = true\n");
+}
+
 #[test]
 fn dnf4_updates_with_critical_and_reboot() {
     let sandbox = Sandbox::new("dnf4");
+    force_dnf(&sandbox);
     fake_dnf4(&sandbox);
 
     let refresh = sandbox.tazaa(&["refresh"]);
     assert!(refresh.status.success(), "{refresh:?}");
     let text = stdout(&sandbox.tazaa(&["status"]));
-    if image_based() {
-        assert!(!sandbox.cache_file("dnf").exists(), "{text}");
-        return;
-    }
     assert!(
-        text.contains("dnf: 34 updates, reboot needed (checked just now)"),
+        text.contains("dnf: 34 updates, 19 critical, reboot needed (checked just now)"),
         "{text}"
     );
     assert!(
@@ -71,6 +68,7 @@ fn dnf4_updates_with_critical_and_reboot() {
 #[test]
 fn dnf5_json_is_preferred() {
     let sandbox = Sandbox::new("dnf5");
+    force_dnf(&sandbox);
     sandbox.fake(
         "dnf5",
         &format!(
@@ -89,12 +87,11 @@ esac"#,
 
     let refresh = sandbox.tazaa(&["refresh"]);
     assert!(refresh.status.success(), "{refresh:?}");
-    if image_based() {
-        assert!(!sandbox.cache_file("dnf").exists());
-        return;
-    }
     let text = stdout(&sandbox.tazaa(&["status"]));
-    assert!(text.contains("dnf: 20 updates, reboot needed"), "{text}");
+    assert!(
+        text.contains("dnf: 20 updates, 3 critical, reboot needed"),
+        "{text}"
+    );
     assert!(
         text.contains("zstd                    1.6.0-1.fc45  (important FEDORA-2026-679c43d99e)"),
         "{text}"
@@ -104,6 +101,7 @@ esac"#,
 #[test]
 fn dnf5_without_json_falls_back_to_text() {
     let sandbox = Sandbox::new("dnf5-text");
+    force_dnf(&sandbox);
     sandbox.fake(
         "dnf5",
         &format!(
@@ -119,29 +117,24 @@ esac"#,
 
     let refresh = sandbox.tazaa(&["refresh"]);
     assert!(refresh.status.success(), "{refresh:?}");
-    if image_based() {
-        assert!(!sandbox.cache_file("dnf").exists());
-        return;
-    }
     let text = stdout(&sandbox.tazaa(&["status"]));
-    assert!(text.contains("dnf: 20 updates, reboot needed"), "{text}");
+    assert!(
+        text.contains("dnf: 20 updates, 3 critical, reboot needed"),
+        "{text}"
+    );
     assert!(text.contains("important FEDORA-2026-679c43d99e"), "{text}");
 }
 
 #[test]
 fn dnf_errors_are_recorded() {
     let sandbox = Sandbox::new("dnf-error");
+    force_dnf(&sandbox);
     sandbox.fake(
         "dnf",
         "echo 'Error: Failed to download metadata for repo' >&2; exit 1",
     );
 
     let refresh = sandbox.tazaa(&["refresh"]);
-    if image_based() {
-        assert!(refresh.status.success());
-        assert!(!sandbox.cache_file("dnf").exists());
-        return;
-    }
     assert!(!refresh.status.success());
     let text = stdout(&sandbox.tazaa(&["status"]));
     assert!(text.contains("dnf: check failed"), "{text}");
@@ -151,13 +144,10 @@ fn dnf_errors_are_recorded() {
 #[test]
 fn nothing_pending() {
     let sandbox = Sandbox::new("dnf-clean");
+    force_dnf(&sandbox);
     sandbox.fake("dnf", "exit 0");
 
     assert!(sandbox.tazaa(&["refresh"]).status.success());
-    if image_based() {
-        assert!(!sandbox.cache_file("dnf").exists());
-        return;
-    }
     assert_eq!(
         stdout(&sandbox.tazaa(&["status"])),
         "dnf: up to date (checked just now)\n"

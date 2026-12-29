@@ -98,7 +98,7 @@ for image in "${images[@]}"; do
             | grep -oE "[^ ]+-[^ -]+-[^ -]+\.(noarch|x86_64|i686|aarch64)" \
             | sed -E "s/-[^-]+-[^-]+$//" | sort -u); do
             re=$(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"$pkg")
-            check "$pkg marked critical" 'grep -qE "^  $re +.*\((.*, )?(important|critical) " <<<"$status"'
+            check "$pkg marked critical" 'grep -qE "^! $re +.*\((.*, )?(important|critical) " <<<"$status"'
         done
     else
         echo "  skip: no Important/Critical advisory pending here; severity mapping is covered by fixture tests"

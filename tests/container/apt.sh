@@ -39,7 +39,7 @@ as_user "tazaa refresh --force"
 out=$(as_user "tazaa status")
 echo "$out"
 echo "$out" | grep -Eq "apt: [0-9]+ updates" || fail "expected pending updates"
-echo "$out" | grep -Eq "^  libc6 +[^ ]+ -> [^ ]+  \([a-z]+-security\)" || fail "expected libc6 from the security pocket"
+echo "$out" | grep -Eq "^! libc6 +[^ ]+ -> [^ ]+  \([a-z]+-security\)" || fail "expected libc6 from the security pocket"
 echo "$out" | grep -q "apply: sudo apt upgrade" || fail "expected apply hint"
 echo "$out" | grep -q "note: package lists" && fail "fresh lists reported stale"
 grep -q "\"severity\": \"critical\"" "$cache" || fail "expected a critical update in the cache"
