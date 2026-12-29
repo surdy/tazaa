@@ -1,0 +1,85 @@
+{
+  "deployments": [
+    {
+      "unlocked": "none",
+      "requested-local-packages": [],
+      "base-commit-meta": {
+        "ostree.manifest-digest": "sha256:bf9a341b86f161d781c3d28a98555c9b2323ee15c8fad45365fdea1d96bcdd7f"
+      },
+      "base-removals": [],
+      "pinned": false,
+      "osname": "default",
+      "base-remote-replacements": {},
+      "regenerate-initramfs": false,
+      "checksum": "4ff4708ef388dfbd2c9ac72493aec02a091b4c375421d6816101572c73c04af5",
+      "container-image-reference-digest": "sha256:bf9a341b86f161d781c3d28a98555c9b2323ee15c8fad45365fdea1d96bcdd7f",
+      "requested-base-local-replacements": [],
+      "id": "default-4b679264f661499781dc4a25a82e9b5f474868eca95a1adc2e0b5703dc4f3c9f.0",
+      "version": "45.20261229.1",
+      "requested-local-fileoverride-packages": [],
+      "requested-base-removals": [],
+      "serial": 0,
+      "base-timestamp": 1798507311,
+      "staged": true,
+      "booted": false,
+      "container-image-reference": "ostree-image-signed:docker://ghcr.io/ublue-os/aurora-dx-nvidia-open:stable",
+      "base-local-replacements": [],
+      "timestamp": 1798536115
+    },
+    {
+      "unlocked": "none",
+      "requested-local-packages": [],
+      "base-commit-meta": {
+        "ostree.manifest-digest": "sha256:f609e84844932329db9f7af3e23697128446b20936f48518617910413a020fee"
+      },
+      "base-removals": [],
+      "pinned": false,
+      "osname": "default",
+      "base-remote-replacements": {},
+      "regenerate-initramfs": false,
+      "checksum": "378ddf14e69de550ed15b8b29a003290e2edbc2dcc9fe50db19a4c8cb8af399e",
+      "container-image-reference-digest": "sha256:f609e84844932329db9f7af3e23697128446b20936f48518617910413a020fee",
+      "requested-base-local-replacements": [],
+      "id": "default-6fe5d098c78fce7116c26a38f29173ff026f1d4cfd05f10a1099ad257c0032fa.0",
+      "version": "45.20261222.1",
+      "requested-local-fileoverride-packages": [],
+      "requested-base-removals": [],
+      "serial": 0,
+      "base-timestamp": 1797902314,
+      "staged": false,
+      "booted": true,
+      "container-image-reference": "ostree-image-signed:docker://ghcr.io/ublue-os/aurora-dx-nvidia-open:stable",
+      "base-local-replacements": [],
+      "timestamp": 1797930796
+    },
+    {
+      "unlocked": "none",
+      "requested-local-packages": [],
+      "base-commit-meta": {
+        "ostree.manifest-digest": "sha256:a67f4a62e85ef91a7a5c70ac07eb19b6222776dbd3eadf33263f2c3ab2bc2377"
+      },
+      "base-removals": [],
+      "pinned": false,
+      "osname": "default",
+      "base-remote-replacements": {},
+      "regenerate-initramfs": false,
+      "checksum": "7014f561a43cedaa1d84856c9770e3196fdfe96006905dc5e55bee8c49220e14",
+      "container-image-reference-digest": "sha256:a67f4a62e85ef91a7a5c70ac07eb19b6222776dbd3eadf33263f2c3ab2bc2377",
+      "requested-base-local-replacements": [],
+      "id": "default-d6d4893f2ae0e2203d39c90db6f6f7a29bf6e4705c7c3eea0d82d5514156d967.0",
+      "version": "45.20261217.2",
+      "requested-local-fileoverride-packages": [],
+      "requested-base-removals": [],
+      "serial": 0,
+      "base-timestamp": 1797549986,
+      "staged": false,
+      "booted": false,
+      "container-image-reference": "ostree-image-signed:docker://ghcr.io/ublue-os/aurora-dx-nvidia-open:stable",
+      "base-local-replacements": [],
+      "timestamp": 1797803224
+    }
+  ],
+  "transaction": null,
+  "cached-update": null,
+  "update-driver": null
+}

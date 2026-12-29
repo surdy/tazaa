@@ -10,6 +10,7 @@ use crate::report::Report;
 
 pub mod brew;
 pub mod flatpak;
+pub mod image;
 
 pub trait Source {
     /// Stable identifier; also the cache file name.
@@ -21,7 +22,11 @@ pub trait Source {
 }
 
 pub fn all() -> Vec<Box<dyn Source>> {
-    vec![Box::new(flatpak::Flatpak), Box::new(brew::Brew::default())]
+    vec![
+        Box::new(flatpak::Flatpak),
+        Box::new(brew::Brew::default()),
+        Box::new(image::Image::default()),
+    ]
 }
 
 /// Locate an executable on `PATH`.
@@ -30,6 +35,13 @@ pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&path)
         .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())
+}
+
+/// Whether this machine boots from an ostree/bootc image (Fedora Atomic and
+/// derivatives). ostree writes this marker at boot; it is the conventional
+/// check and needs no privileges.
+pub(crate) fn is_image_based() -> bool {
+    std::path::Path::new("/run/ostree-booted").exists()
 }
 
 /// Run a command in the C locale and return its stdout, failing with the

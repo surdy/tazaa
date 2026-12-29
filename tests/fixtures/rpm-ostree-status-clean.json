@@ -1,0 +1,115 @@
+{
+  "deployments": [
+    {
+      "unlocked": "none",
+      "packages": [
+        "vconfig"
+      ],
+      "requested-local-packages": [],
+      "base-commit-meta": {
+        "ostree.manifest-digest": "sha256:f609e84844932329db9f7af3e23697128446b20936f48518617910413a020fee"
+      },
+      "base-removals": [],
+      "pinned": false,
+      "osname": "default",
+      "base-remote-replacements": {},
+      "regenerate-initramfs": false,
+      "checksum": "6fe5d098c78fce7116c26a38f29173ff026f1d4cfd05f10a1099ad257c0032fa",
+      "container-image-reference-digest": "sha256:f609e84844932329db9f7af3e23697128446b20936f48518617910413a020fee",
+      "requested-base-local-replacements": [],
+      "id": "default-6fe5d098c78fce7116c26a38f29173ff026f1d4cfd05f10a1099ad257c0032fa.0",
+      "version": "45.20261222.1",
+      "requested-local-fileoverride-packages": [],
+      "base-checksum": "378ddf14e69de550ed15b8b29a003290e2edbc2dcc9fe50db19a4c8cb8af399e",
+      "requested-base-removals": [],
+      "requested-packages": [
+        "vconfig"
+      ],
+      "serial": 0,
+      "base-timestamp": 1797902314,
+      "staged": false,
+      "booted": true,
+      "layered-commit-meta": {
+        "rpmostree.clientlayer": true,
+        "rpmostree.clientlayer_version": 6,
+        "rpmostree.state-sha512": "48fbf729e233cec0ae7c6d88ecef8ce76402d734f0827f4e696b4b48c1dfb1acfb4624582e47b721b87b50350bc3c943ec534b8265e2c8fb929f6ed1c71a2d83",
+        "rpmostree.rpmmd-repos": [
+          {
+            "id": "updates",
+            "timestamp": 1797901103
+          },
+          {
+            "id": "fedora",
+            "timestamp": 1793218669
+          },
+          {
+            "id": "updates-archive",
+            "timestamp": 1797903825
+          }
+        ],
+        "ostree.linux": "7.3.9-300.fc45.x86_64",
+        "ostree.bootable": true
+      },
+      "container-image-reference": "ostree-image-signed:docker://ghcr.io/ublue-os/aurora-dx-nvidia-open:stable",
+      "base-local-replacements": [],
+      "timestamp": 1797930796
+    },
+    {
+      "unlocked": "none",
+      "packages": [
+        "vconfig"
+      ],
+      "requested-local-packages": [],
+      "base-commit-meta": {
+        "ostree.manifest-digest": "sha256:a67f4a62e85ef91a7a5c70ac07eb19b6222776dbd3eadf33263f2c3ab2bc2377"
+      },
+      "base-removals": [],
+      "pinned": false,
+      "osname": "default",
+      "base-remote-replacements": {},
+      "regenerate-initramfs": false,
+      "checksum": "d6d4893f2ae0e2203d39c90db6f6f7a29bf6e4705c7c3eea0d82d5514156d967",
+      "container-image-reference-digest": "sha256:a67f4a62e85ef91a7a5c70ac07eb19b6222776dbd3eadf33263f2c3ab2bc2377",
+      "requested-base-local-replacements": [],
+      "id": "default-d6d4893f2ae0e2203d39c90db6f6f7a29bf6e4705c7c3eea0d82d5514156d967.0",
+      "version": "45.20261217.2",
+      "requested-local-fileoverride-packages": [],
+      "base-checksum": "7014f561a43cedaa1d84856c9770e3196fdfe96006905dc5e55bee8c49220e14",
+      "requested-base-removals": [],
+      "requested-packages": [
+        "vconfig"
+      ],
+      "serial": 0,
+      "base-timestamp": 1797549986,
+      "staged": false,
+      "booted": false,
+      "layered-commit-meta": {
+        "rpmostree.clientlayer": true,
+        "rpmostree.clientlayer_version": 6,
+        "rpmostree.state-sha512": "48fbf729e233cec0ae7c6d88ecef8ce76402d734f0827f4e696b4b48c1dfb1acfb4624582e47b721b87b50350bc3c943ec534b8265e2c8fb929f6ed1c71a2d83",
+        "rpmostree.rpmmd-repos": [
+          {
+            "id": "updates",
+            "timestamp": 1797728311
+          },
+          {
+            "id": "fedora",
+            "timestamp": 1793218669
+          },
+          {
+            "id": "updates-archive",
+            "timestamp": 1797731214
+          }
+        ],
+        "ostree.linux": "7.3.9-300.fc45.x86_64",
+        "ostree.bootable": true
+      },
+      "container-image-reference": "ostree-image-signed:docker://ghcr.io/ublue-os/aurora-dx-nvidia-open:stable",
+      "base-local-replacements": [],
+      "timestamp": 1797803224
+    }
+  ],
+  "transaction": null,
+  "cached-update": null,
+  "update-driver": null
+}
