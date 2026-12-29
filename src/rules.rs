@@ -24,10 +24,12 @@
 //! pending update whose name matches is critical. The text before the first
 //! `:` is read as a source id when it is a plain word (letters, digits, `-`
 //! and `_`); anything else, such as `*:foo` or an image reference like
-//! `ghcr.io/ublue-os/aurora:stable`, is a pattern for every source. So write
-//! an apt multiarch name with its source (`apt:libc6:i386`), or without the
-//! arch at all (`libc6`, see below); `libc6:i386` alone is rejected as naming
-//! an unknown source `libc6`.
+//! `ghcr.io/ublue-os/aurora:stable`, is a pattern for every source. So a
+//! pattern that itself starts with a plain word and `:` needs its source in
+//! front: write an apt multiarch name as `apt:libc6:i386` (or just `libc6`,
+//! see below) and an image tag as `image:aurora:stable` (or just `aurora`).
+//! `libc6:i386` or `aurora:stable` alone is rejected as naming an unknown
+//! source.
 //!
 //! Patterns are globs, matched against the whole name and ignoring case:
 //! `*` matches any run of characters (including none), `?` exactly one, and
@@ -36,7 +38,7 @@
 //!
 //! - the name as the source reports it: `org.mozilla.firefox`,
 //!   `UEFI dbx` (fwupd device names may contain spaces), `libc6:i386`;
-//! - its last `/`-separated part, so `aurora:stable` matches the image
+//! - its last `/`-separated part, so `image:aurora:stable` matches the image
 //!   `ghcr.io/ublue-os/aurora:stable` and `foo` a brew tap's `user/tap/foo`;
 //! - either of those without a trailing `:suffix`, so `libc6` matches apt's
 //!   `libc6:i386` and `aurora` the image above.
@@ -322,6 +324,13 @@ mod tests {
         let w = Watch::parse("brew:git").unwrap();
         assert_eq!(w.source.as_deref(), Some("brew"));
         assert_eq!(w.pattern, vec!['g', 'i', 't']);
+        let w = Watch::parse("image:aurora:stable").unwrap();
+        assert_eq!(w.source.as_deref(), Some("image"));
+        assert_eq!(w.pattern.iter().collect::<String>(), "aurora:stable");
+        assert_eq!(
+            Watch::parse("aurora:stable").unwrap().source.as_deref(),
+            Some("aurora")
+        );
         let w = Watch::parse("apt:libc6:i386").unwrap();
         assert_eq!(w.source.as_deref(), Some("apt"));
         assert_eq!(w.pattern.iter().collect::<String>(), "libc6:i386");

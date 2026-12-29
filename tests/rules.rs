@@ -180,9 +180,11 @@ fn unknown_source_in_the_watchlist_is_rejected_by_status() {
     );
     // A multiarch name without its source reads as an unknown source too,
     // and the message shows the entry as written.
-    sandbox.config("[rules]\nwatchlist = [\"libc6:i386\"]\n");
-    let stderr = String::from_utf8_lossy(&sandbox.tazaa(&["status"]).stderr).into_owned();
-    assert!(stderr.contains(r#""libc6:i386""#), "{stderr}");
+    for entry in ["libc6:i386", "aurora:stable"] {
+        sandbox.config(&format!("[rules]\nwatchlist = [{entry:?}]\n"));
+        let stderr = String::from_utf8_lossy(&sandbox.tazaa(&["status"]).stderr).into_owned();
+        assert!(stderr.contains(&format!("{entry:?}")), "{stderr}");
+    }
 
     // The banner cannot check source ids; such an entry simply never matches.
     sandbox.config("[rules]\nwatchlist = [\"brw:git\", \"*firefox*\"]\n");
@@ -201,7 +203,7 @@ fn patterns_fit_each_sources_names() {
         watchlist = [
             "libc6",              # apt multiarch, arch ignored
             "SYSTEM firmware",    # fwupd name with a space, any case
-            "aurora",             # last part of the image reference, tag ignored
+            "image:aurora:stable", # last part of the image reference, with its tag
             "brew:tool",          # a tap formula by its short name
             "org.gnome.Platfor?", # one-character wildcard
         ]
@@ -228,6 +230,10 @@ fn patterns_fit_each_sources_names() {
         line(&text, "flatpak"),
         "  flatpak  2 updates, 1 critical: org.gnome.Platform"
     );
+
+    // The image's short name without its tag works too.
+    sandbox.config("[rules]\nwatchlist = [\"aurora\"]\n");
+    assert!(banner(&sandbox).contains("1 critical: ghcr.io/ublue-os/aurora:stable"));
 
     // Near misses do not match.
     sandbox.config("[rules]\nwatchlist = [\"firefox\", \"ublue-os\", \"libc\", \"tap\"]\n");
