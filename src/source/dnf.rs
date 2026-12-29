@@ -1,0 +1,726 @@
+//! Package upgrades on dnf-based distributions (Fedora, RHEL and its
+//! rebuilds), for both dnf4 and dnf5, checked without root.
+//!
+//! dnf exists on image-based Fedora (Atomic desktops, CoreOS) too, but there
+//! the system is updated as a whole image and `dnf check-upgrade` describes a
+//! package set nobody will ever install, so the source stays out of the way
+//! unless forced.
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+use super::{Source, find_program, is_image_based, run, run_accepting};
+use crate::report::{Item, Report, Severity};
+
+/// Options come from `[sources.dnf]` in the config file.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Dnf {
+    /// Check even on an image-based system, where dnf is not how the
+    /// system updates.
+    pub force_on_image_based: bool,
+}
+
+/// Packages whose upgrade only takes effect after a reboot.
+const KERNEL_PACKAGES: [&str; 2] = ["kernel", "kernel-core"];
+
+/// `dnf check-upgrade` exits 100 when upgrades are pending and 0 when not.
+const CHECK_UPGRADE_OK: [i32; 2] = [0, 100];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Generation {
+    Dnf4,
+    Dnf5,
+}
+
+impl Dnf {
+    /// Which dnf to talk to. Fedora 41+ ships dnf5 under both names; where
+    /// only `dnf` exists it is dnf4 (RHEL 9 and its rebuilds, older Fedora).
+    fn generation() -> Option<Generation> {
+        if find_program("dnf5").is_some() {
+            Some(Generation::Dnf5)
+        } else if find_program("dnf").is_some() {
+            Some(Generation::Dnf4)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether the source should run, given what the machine looks like.
+fn applies(has_dnf: bool, image_based: bool, force_on_image_based: bool) -> bool {
+    has_dnf && (!image_based || force_on_image_based)
+}
+
+impl Source for Dnf {
+    fn id(&self) -> &'static str {
+        "dnf"
+    }
+
+    fn detect(&self) -> bool {
+        applies(
+            Self::generation().is_some(),
+            is_image_based(),
+            self.force_on_image_based,
+        )
+    }
+
+    fn check(&self) -> Result<Report> {
+        let generation = Self::generation().context("dnf is no longer on PATH")?;
+        let (upgrades, advisories) = match generation {
+            Generation::Dnf5 => (dnf5_upgrades()?, dnf5_advisories()?),
+            Generation::Dnf4 => {
+                let (_, out) = run_accepting("dnf", &["check-upgrade"], &CHECK_UPGRADE_OK)?;
+                let info = run("dnf", &["updateinfo", "list", "--updates", "--security"])?;
+                (parse_check_upgrade(&out), parse_dnf4_updateinfo(&info))
+            }
+        };
+        let installed = installed_versions(&upgrades)?;
+        Ok(report(&upgrades, &advisories, &installed))
+    }
+}
+
+/// Prefer dnf5's JSON; fall back to its text output on releases whose
+/// `check-upgrade` predates `--json`.
+fn dnf5_upgrades() -> Result<Vec<Upgrade>> {
+    match run_accepting("dnf5", &["check-upgrade", "--json"], &CHECK_UPGRADE_OK)
+        .and_then(|(_, out)| parse_dnf5_check_upgrade_json(&out))
+    {
+        Ok(upgrades) => Ok(upgrades),
+        Err(_) => {
+            let (_, out) = run_accepting("dnf5", &["check-upgrade"], &CHECK_UPGRADE_OK)?;
+            Ok(parse_check_upgrade(&out))
+        }
+    }
+}
+
+fn dnf5_advisories() -> Result<Vec<Advisory>> {
+    let args = ["advisory", "list", "--updates", "--security"];
+    let json = [&args[..], &["--json"]].concat();
+    match run("dnf5", &json).and_then(|out| parse_dnf5_advisories_json(&out)) {
+        Ok(advisories) => Ok(advisories),
+        Err(_) => Ok(parse_dnf5_advisories_text(&run("dnf5", &args)?)),
+    }
+}
+
+/// One installed package, `name.arch` → newest installed EVR. Several
+/// versions of a package (kernels) can be installed at once.
+fn installed_versions(upgrades: &[Upgrade]) -> Result<HashMap<String, String>> {
+    if upgrades.is_empty() || find_program("rpm").is_none() {
+        return Ok(HashMap::new());
+    }
+    let mut names: Vec<&str> = upgrades.iter().map(|u| u.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut args = vec![
+        "-q",
+        "--qf",
+        "%{NAME}.%{ARCH} %{EPOCH}:%{VERSION}-%{RELEASE}\\n",
+    ];
+    args.extend(names);
+    // rpm exits non-zero if any name is not installed (e.g. an obsoleter),
+    // while still printing the rest.
+    let (_, out) = run_accepting("rpm", &args, &[0, 1])?;
+    Ok(parse_rpm_query(&out))
+}
+
+/// A pending upgrade, as dnf lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Upgrade {
+    name: String,
+    arch: String,
+    /// `[epoch:]version-release`, epoch only when non-zero.
+    evr: String,
+}
+
+impl Upgrade {
+    fn key(&self) -> String {
+        format!("{}.{}", self.name, self.arch)
+    }
+}
+
+/// A security advisory covering a package, keyed like [`Upgrade::key`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Advisory {
+    id: String,
+    severity: String,
+    package: String,
+}
+
+impl Advisory {
+    /// Only these get a package flagged critical.
+    fn is_critical(&self) -> bool {
+        self.severity.eq_ignore_ascii_case("important")
+            || self.severity.eq_ignore_ascii_case("critical")
+    }
+
+    fn rank(&self) -> u8 {
+        u8::from(self.severity.eq_ignore_ascii_case("critical"))
+    }
+}
+
+/// Split `name.arch`. The arch is everything after the last dot, which must
+/// look like an rpm arch (e.g. `x86_64`, `noarch`, `i686`).
+fn split_name_arch(token: &str) -> Option<(&str, &str)> {
+    let (name, arch) = token.rsplit_once('.')?;
+    let arch_ok = !arch.is_empty()
+        && arch
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    (!name.is_empty() && arch_ok).then_some((name, arch))
+}
+
+/// `[epoch:]version-release` with a version that starts with a digit, as
+/// opposed to a column of progress noise.
+fn looks_like_evr(token: &str) -> bool {
+    let version = token.split_once(':').map_or(token, |(_, v)| v);
+    version.contains('-') && version.starts_with(|c: char| c.is_ascii_alphanumeric())
+}
+
+/// Parse the text of `dnf check-upgrade` (dnf4 and dnf5): rows of
+/// `name.arch  evr  repo`, where dnf4 moves `evr repo` onto the next line
+/// when the name is too wide for its column. Anything else (metadata
+/// progress, "Last metadata expiration check", headers) is skipped, and the
+/// "Obsoleting Packages" trailer is ignored because the obsoleting packages
+/// are already in the main list.
+fn parse_check_upgrade(output: &str) -> Vec<Upgrade> {
+    let mut upgrades = Vec::new();
+    let mut pending_name: Option<&str> = None;
+    for line in output.lines() {
+        if line
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("obsoleting")
+        {
+            break;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let row = match (pending_name.take(), cols.as_slice()) {
+            (_, [name_arch, evr, _repo]) => Some((*name_arch, *evr)),
+            (Some(name_arch), [evr, _repo]) if line.starts_with(char::is_whitespace) => {
+                Some((name_arch, *evr))
+            }
+            (_, [name_arch]) if split_name_arch(name_arch).is_some() => {
+                pending_name = Some(name_arch);
+                None
+            }
+            _ => None,
+        };
+        let Some((name_arch, evr)) = row else {
+            continue;
+        };
+        if let (Some((name, arch)), true) = (split_name_arch(name_arch), looks_like_evr(evr)) {
+            upgrades.push(Upgrade {
+                name: name.to_string(),
+                arch: arch.to_string(),
+                evr: evr.to_string(),
+            });
+        }
+    }
+    upgrades
+}
+
+#[derive(Deserialize)]
+struct Dnf5CheckUpgrade {
+    #[serde(default)]
+    upgrades: Vec<Dnf5Upgrade>,
+}
+
+#[derive(Deserialize)]
+struct Dnf5Upgrade {
+    name: String,
+    arch: String,
+    evr: String,
+}
+
+fn parse_dnf5_check_upgrade_json(output: &str) -> Result<Vec<Upgrade>> {
+    if output.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed: Dnf5CheckUpgrade =
+        serde_json::from_str(output).context("parsing `dnf5 check-upgrade --json`")?;
+    Ok(parsed
+        .upgrades
+        .into_iter()
+        .map(|u| Upgrade {
+            name: u.name,
+            arch: u.arch,
+            evr: u.evr,
+        })
+        .collect())
+}
+
+/// `name-[epoch:]version-release.arch` → `name.arch`.
+fn nevra_key(nevra: &str) -> Option<String> {
+    let (rest, arch) = nevra.rsplit_once('.')?;
+    let (rest, _release) = rest.rsplit_once('-')?;
+    let (name, _version) = rest.rsplit_once('-')?;
+    (!name.is_empty()).then(|| format!("{name}.{arch}"))
+}
+
+#[derive(Deserialize)]
+struct Dnf5Advisory {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    severity: String,
+    nevra: String,
+}
+
+fn parse_dnf5_advisories_json(output: &str) -> Result<Vec<Advisory>> {
+    if output.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed: Vec<Dnf5Advisory> =
+        serde_json::from_str(output).context("parsing `dnf5 advisory list --json`")?;
+    Ok(parsed
+        .into_iter()
+        .filter(|a| a.kind == "security")
+        .filter_map(|a| {
+            Some(Advisory {
+                package: nevra_key(&a.nevra)?,
+                id: a.name,
+                severity: a.severity,
+            })
+        })
+        .collect())
+}
+
+/// dnf5's table: `Name  Type  Severity  Package  Issued`.
+fn parse_dnf5_advisories_text(output: &str) -> Vec<Advisory> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            match cols.as_slice() {
+                [id, "security", severity, nevra, ..] => Some(Advisory {
+                    package: nevra_key(nevra)?,
+                    id: id.to_string(),
+                    severity: severity.to_string(),
+                }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// dnf4's `updateinfo list`: `ID  Severity/Sec.  nevra`; non-security
+/// advisories carry their type (`bugfix`, `enhancement`) instead.
+fn parse_dnf4_updateinfo(output: &str) -> Vec<Advisory> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            let [id, kind, nevra] = cols.as_slice() else {
+                return None;
+            };
+            let severity = kind.strip_suffix("/Sec.")?;
+            Some(Advisory {
+                package: nevra_key(nevra)?,
+                id: id.to_string(),
+                severity: severity.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// `name.arch epoch:version-release` lines from `rpm -q --qf`, where rpm
+/// writes an absent epoch as `(none)`. Lines like "package x is not
+/// installed" are skipped. The newest version wins when several are
+/// installed.
+fn parse_rpm_query(output: &str) -> HashMap<String, String> {
+    let mut installed: HashMap<String, String> = HashMap::new();
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let [name_arch, evr] = cols.as_slice() else {
+            continue;
+        };
+        if split_name_arch(name_arch).is_none() {
+            continue;
+        }
+        let evr = match evr.split_once(':') {
+            Some(("(none)" | "0", rest)) => rest.to_string(),
+            _ => evr.to_string(),
+        };
+        if !looks_like_evr(&evr) {
+            continue;
+        }
+        match installed.get(*name_arch) {
+            Some(existing) if compare_evr(existing, &evr) != Ordering::Less => {}
+            _ => {
+                installed.insert(name_arch.to_string(), evr);
+            }
+        }
+    }
+    installed
+}
+
+/// Order two `[epoch:]version-release` strings the way rpm does, closely
+/// enough to pick the newest of several installed kernels.
+fn compare_evr(a: &str, b: &str) -> Ordering {
+    fn split(evr: &str) -> (u64, &str, &str) {
+        let (epoch, rest) = match evr.split_once(':') {
+            Some((e, rest)) => (e.parse().unwrap_or(0), rest),
+            None => (0, evr),
+        };
+        let (version, release) = rest.rsplit_once('-').unwrap_or((rest, ""));
+        (epoch, version, release)
+    }
+    let (ea, va, ra) = split(a);
+    let (eb, vb, rb) = split(b);
+    ea.cmp(&eb)
+        .then_with(|| rpmvercmp(va, vb))
+        .then_with(|| rpmvercmp(ra, rb))
+}
+
+/// rpm's segment-wise comparison: digits compare numerically and beat
+/// letters, `~` sorts before anything, separators only delimit.
+fn rpmvercmp(a: &str, b: &str) -> Ordering {
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    loop {
+        let skip = |s: &[u8]| {
+            s.iter()
+                .position(|c| c.is_ascii_alphanumeric() || *c == b'~')
+                .unwrap_or(s.len())
+        };
+        a = &a[skip(a)..];
+        b = &b[skip(b)..];
+        match (a.first(), b.first()) {
+            (Some(b'~'), Some(b'~')) => {
+                a = &a[1..];
+                b = &b[1..];
+                continue;
+            }
+            (Some(b'~'), _) => return Ordering::Less,
+            (_, Some(b'~')) => return Ordering::Greater,
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            _ => {}
+        }
+        let numeric = a[0].is_ascii_digit();
+        let take = |s: &[u8]| {
+            s.iter()
+                .position(|c| {
+                    if numeric {
+                        !c.is_ascii_digit()
+                    } else {
+                        !c.is_ascii_alphabetic()
+                    }
+                })
+                .unwrap_or(s.len())
+        };
+        let (la, lb) = (take(a), take(b));
+        if lb == 0 {
+            // b's segment is of the other kind: numbers are newer.
+            return if numeric {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
+        }
+        let (sa, sb) = (&a[..la], &b[..lb]);
+        let order = if numeric {
+            let trim = |s: &[u8]| {
+                let start = s.iter().position(|c| *c != b'0').unwrap_or(s.len());
+                s[start..].to_vec()
+            };
+            let (ta, tb) = (trim(sa), trim(sb));
+            ta.len().cmp(&tb.len()).then_with(|| ta.cmp(&tb))
+        } else {
+            sa.cmp(sb)
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+        a = &a[la..];
+        b = &b[lb..];
+    }
+}
+
+/// Combine what dnf and rpm said into the cached report.
+fn report(
+    upgrades: &[Upgrade],
+    advisories: &[Advisory],
+    installed: &HashMap<String, String>,
+) -> Report {
+    // The most severe Important/Critical advisory per package.
+    let mut worst: HashMap<&str, &Advisory> = HashMap::new();
+    for advisory in advisories.iter().filter(|a| a.is_critical()) {
+        let slot = worst.entry(advisory.package.as_str()).or_insert(advisory);
+        if advisory.rank() > slot.rank() {
+            *slot = advisory;
+        }
+    }
+    let mut arches: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for u in upgrades {
+        arches.entry(&u.name).or_default().insert(&u.arch);
+    }
+
+    let mut seen = HashSet::new();
+    let items = upgrades
+        .iter()
+        .filter(|u| seen.insert(u.key()))
+        .map(|u| {
+            let key = u.key();
+            let advisory = worst.get(key.as_str());
+            let mut detail = Vec::new();
+            if arches[u.name.as_str()].len() > 1 {
+                detail.push(u.arch.clone());
+            }
+            if let Some(a) = advisory {
+                detail.push(format!("{} {}", a.severity.to_ascii_lowercase(), a.id));
+            }
+            Item {
+                name: u.name.clone(),
+                current: installed.get(&key).cloned(),
+                available: Some(u.evr.clone()),
+                severity: if advisory.is_some() {
+                    Severity::Critical
+                } else {
+                    Severity::Normal
+                },
+                detail: (!detail.is_empty()).then(|| detail.join(", ")),
+            }
+        })
+        .collect();
+    Report {
+        items,
+        reboot_required: upgrades
+            .iter()
+            .any(|u| KERNEL_PACKAGES.contains(&u.name.as_str())),
+        apply_hint: Some("sudo dnf upgrade".into()),
+        notes: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DNF5_TEXT: &str = include_str!("../../tests/fixtures/dnf5-check-upgrade.txt");
+    const DNF5_STDERR: &str = include_str!("../../tests/fixtures/dnf5-check-upgrade-stderr.txt");
+    const DNF5_JSON: &str = include_str!("../../tests/fixtures/dnf5-check-upgrade.json");
+    const DNF5_ADV_JSON: &str = include_str!("../../tests/fixtures/dnf5-advisory-list.json");
+    const DNF5_ADV_TEXT: &str = include_str!("../../tests/fixtures/dnf5-advisory-list.txt");
+    const DNF4_TEXT: &str = include_str!("../../tests/fixtures/dnf4-check-upgrade.txt");
+    const DNF4_STDERR: &str = include_str!("../../tests/fixtures/dnf4-check-upgrade-stderr.txt");
+    const DNF4_NARROW: &str = include_str!("../../tests/fixtures/dnf4-check-upgrade-narrow.txt");
+    const DNF4_OBSOLETES: &str =
+        include_str!("../../tests/fixtures/dnf4-check-upgrade-obsoletes.txt");
+    const DNF4_INFO: &str = include_str!("../../tests/fixtures/dnf4-updateinfo-list.txt");
+    const RPM_QUERY: &str = include_str!("../../tests/fixtures/dnf-rpm-query.txt");
+
+    fn find<'a>(upgrades: &'a [Upgrade], key: &str) -> &'a Upgrade {
+        upgrades.iter().find(|u| u.key() == key).unwrap()
+    }
+
+    #[test]
+    fn dnf5_text_and_json_agree() {
+        let text = parse_check_upgrade(DNF5_TEXT);
+        let json = parse_dnf5_check_upgrade_json(DNF5_JSON).unwrap();
+        assert_eq!(text.len(), 20);
+        assert_eq!(text, json);
+        assert_eq!(find(&json, "openssl-libs.x86_64").evr, "1:4.0.4-1.fc45");
+        assert_eq!(find(&json, "glibc.i686").evr, "2.44-3.fc45");
+        assert_eq!(find(&json, "glibc.x86_64").evr, "2.44-3.fc45");
+    }
+
+    #[test]
+    fn progress_and_expiration_lines_are_noise() {
+        for noise in [DNF5_STDERR, DNF4_STDERR] {
+            assert!(parse_check_upgrade(noise).is_empty(), "{noise}");
+        }
+        let merged = format!("{DNF4_STDERR}{DNF4_TEXT}");
+        assert_eq!(parse_check_upgrade(&merged), parse_check_upgrade(DNF4_TEXT));
+    }
+
+    #[test]
+    fn dnf4_rows_and_wrapped_names() {
+        let wide = parse_check_upgrade(DNF4_TEXT);
+        assert_eq!(wide.len(), 34);
+        let narrow = parse_check_upgrade(DNF4_NARROW);
+        assert!(DNF4_NARROW.contains("glibc-minimal-langpack.x86_64\n"));
+        assert_eq!(narrow, wide);
+        let langpack = find(&narrow, "glibc-minimal-langpack.x86_64");
+        assert_eq!(langpack.evr, "2.34-290.el9_9.3");
+        assert_eq!(find(&wide, "shadow-utils.x86_64").evr, "2:4.9-17.el9_9.1");
+    }
+
+    #[test]
+    fn obsoleting_trailer_is_ignored() {
+        let upgrades = parse_check_upgrade(DNF4_OBSOLETES);
+        let names: Vec<String> = upgrades.iter().map(Upgrade::key).collect();
+        assert_eq!(
+            names,
+            [
+                "grub2-common.noarch",
+                "grub2-tools.x86_64",
+                "python-unversioned-command.noarch"
+            ]
+        );
+    }
+
+    #[test]
+    fn name_arch_and_nevra_splitting() {
+        assert_eq!(
+            split_name_arch("python3-dnf-plugin-versionlock.noarch"),
+            Some(("python3-dnf-plugin-versionlock", "noarch"))
+        );
+        assert_eq!(split_name_arch("loaded."), None);
+        assert_eq!(split_name_arch("Upgrades"), None);
+        assert_eq!(
+            nevra_key("openssl-libs-1:3.5.10-1.el9_9.i686").as_deref(),
+            Some("openssl-libs.i686")
+        );
+        assert_eq!(
+            nevra_key("kernel-core-5.14.0-741.38.1.el9_9.x86_64").as_deref(),
+            Some("kernel-core.x86_64")
+        );
+    }
+
+    #[test]
+    fn dnf5_advisories_json_and_text_agree() {
+        let json = parse_dnf5_advisories_json(DNF5_ADV_JSON).unwrap();
+        // The text table also lists bugfix advisories; only security ones count.
+        let text = parse_dnf5_advisories_text(DNF5_ADV_TEXT);
+        assert_eq!(json.len(), 12);
+        assert_eq!(text.len(), json.len());
+        let sorted = |mut v: Vec<Advisory>| {
+            v.sort_by(|a, b| (&a.package, &a.id).cmp(&(&b.package, &b.id)));
+            v
+        };
+        assert_eq!(sorted(json), sorted(text));
+    }
+
+    #[test]
+    fn dnf4_updateinfo_with_many_advisories_per_package() {
+        let advisories = parse_dnf4_updateinfo(DNF4_INFO);
+        let kernel: Vec<&Advisory> = advisories
+            .iter()
+            .filter(|a| a.package == "kernel-core.x86_64")
+            .collect();
+        assert_eq!(kernel.len(), 13);
+        assert!(kernel.iter().any(|a| a.severity == "Critical"));
+        let low = advisories.iter().find(|a| a.package == "gnupg2.x86_64");
+        assert_eq!(low.unwrap().severity, "Low");
+    }
+
+    #[test]
+    fn rpm_query_picks_newest_and_drops_none_epoch() {
+        let installed = parse_rpm_query(RPM_QUERY);
+        assert_eq!(installed["openssl-libs.x86_64"], "1:3.5.9-1.el9_9");
+        assert_eq!(installed["openssl-libs.i686"], "1:3.5.9-1.el9_9");
+        assert_eq!(installed["kernel-core.x86_64"], "5.14.0-741.24.1.el9_9");
+        assert_eq!(installed["vim-minimal.x86_64"], "2:8.2.2637-43.el9_9");
+        assert!(!installed.contains_key("package"));
+    }
+
+    #[test]
+    fn evr_ordering() {
+        assert_eq!(
+            compare_evr("5.14.0-741.24.1.el9_9", "5.14.0-741.9.1.el9_9"),
+            Ordering::Greater
+        );
+        assert_eq!(compare_evr("1:1.0-1", "2.0-1"), Ordering::Greater);
+        assert_eq!(compare_evr("1.0~rc1-1", "1.0-1"), Ordering::Less);
+        assert_eq!(compare_evr("1.0a-1", "1.0.1-1"), Ordering::Less);
+        assert_eq!(compare_evr("1.01-1", "1.1-1"), Ordering::Equal);
+    }
+
+    #[test]
+    fn dnf4_report_marks_important_and_critical() {
+        let upgrades = parse_check_upgrade(DNF4_TEXT);
+        let advisories = parse_dnf4_updateinfo(DNF4_INFO);
+        let installed = parse_rpm_query(RPM_QUERY);
+        let report = report(&upgrades, &advisories, &installed);
+
+        assert!(report.reboot_required);
+        assert_eq!(report.apply_hint.as_deref(), Some("sudo dnf upgrade"));
+        let item = |name: &str, detail_prefix: &str| {
+            report
+                .items
+                .iter()
+                .find(|i| {
+                    i.name == name && i.detail.as_deref().unwrap_or("").starts_with(detail_prefix)
+                })
+                .unwrap_or_else(|| panic!("{name} {detail_prefix}"))
+        };
+
+        let kernel = item("kernel-core", "");
+        assert_eq!(kernel.severity, Severity::Critical);
+        assert_eq!(kernel.current.as_deref(), Some("5.14.0-741.24.1.el9_9"));
+        assert_eq!(kernel.available.as_deref(), Some("5.14.0-741.38.1.el9_9"));
+        assert!(
+            kernel
+                .detail
+                .as_deref()
+                .unwrap()
+                .starts_with("critical RLSA-")
+        );
+
+        // Same name on two arches: one item each, told apart by arch.
+        let ssl32 = item("openssl-libs", "i686");
+        let ssl64 = item("openssl-libs", "x86_64");
+        assert_eq!(ssl32.severity, Severity::Critical);
+        assert_eq!(ssl64.current.as_deref(), Some("1:3.5.9-1.el9_9"));
+        assert_eq!(ssl64.available.as_deref(), Some("1:3.5.10-1.el9_9"));
+        assert_eq!(
+            ssl64.detail.as_deref(),
+            Some("x86_64, important RLSA-2026:111466")
+        );
+
+        assert_eq!(item("glib2", "").severity, Severity::Normal); // Moderate
+        assert_eq!(item("gnupg2", "").severity, Severity::Normal); // Low
+        assert_eq!(item("rocky-release", "").severity, Severity::Normal); // none
+        assert_eq!(item("rocky-release", "").detail, None);
+    }
+
+    #[test]
+    fn dnf5_report_marks_important() {
+        let upgrades = parse_dnf5_check_upgrade_json(DNF5_JSON).unwrap();
+        let advisories = parse_dnf5_advisories_json(DNF5_ADV_JSON).unwrap();
+        let report = report(&upgrades, &advisories, &HashMap::new());
+        let critical: Vec<(&str, Option<&str>)> = report
+            .items
+            .iter()
+            .filter(|i| i.severity == Severity::Critical)
+            .map(|i| (i.name.as_str(), i.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            critical,
+            [
+                ("libzstd", Some("i686, important FEDORA-2026-679c43d99e")),
+                ("libzstd", Some("x86_64, important FEDORA-2026-679c43d99e")),
+                ("zstd", Some("important FEDORA-2026-679c43d99e")),
+            ]
+        );
+        assert!(report.reboot_required);
+    }
+
+    #[test]
+    fn no_upgrades_no_reboot() {
+        let report = report(&[], &parse_dnf4_updateinfo(DNF4_INFO), &HashMap::new());
+        assert!(report.items.is_empty());
+        assert!(!report.reboot_required);
+        assert!(parse_check_upgrade("").is_empty());
+        assert!(parse_dnf5_check_upgrade_json("").unwrap().is_empty());
+        assert!(
+            parse_dnf5_check_upgrade_json("{\"upgrades\":[]}")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn image_based_systems_need_forcing() {
+        assert!(applies(true, false, false));
+        assert!(!applies(true, true, false));
+        assert!(applies(true, true, true));
+        assert!(!applies(false, false, true));
+    }
+}

@@ -13,6 +13,7 @@ use crate::report::Report;
 
 pub mod apt;
 pub mod brew;
+pub mod dnf;
 pub mod flatpak;
 pub mod fwupd;
 pub mod image;
@@ -45,6 +46,7 @@ pub fn all(config: &Config) -> Result<Vec<Box<dyn Source>>> {
         configured::<image::Image>(config)?,
         configured::<fwupd::Fwupd>(config)?,
         configured::<apt::Apt>(config)?,
+        configured::<dnf::Dnf>(config)?,
     ])
 }
 
@@ -95,6 +97,11 @@ pub(crate) struct Finished {
 /// "nothing to do".
 pub(crate) fn run_allowing(program: &str, args: &[&str], ok: &[i32]) -> Result<Finished> {
     execute(program, args, &[], ok)
+}
+
+/// [`run_allowing`] for callers that only need the exit code and stdout.
+pub(crate) fn run_accepting(program: &str, args: &[&str], ok: &[i32]) -> Result<(i32, String)> {
+    run_allowing(program, args, ok).map(|finished| (finished.code, finished.stdout))
 }
 
 fn execute(program: &str, args: &[&str], env: &[(&str, &str)], ok: &[i32]) -> Result<Finished> {

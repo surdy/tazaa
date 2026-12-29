@@ -1,0 +1,23 @@
+Name                   Type        Severity                                     Package              Issued
+FEDORA-2026-0340e84915 bugfix      None                     systemd-262.2-1.fc45.x86_64 2026-11-30 01:46:28
+FEDORA-2026-0340e84915 bugfix      None                systemd-libs-262.2-1.fc45.x86_64 2026-11-30 01:46:28
+FEDORA-2026-0340e84915 bugfix      None              systemd-shared-262.2-1.fc45.x86_64 2026-11-30 01:46:28
+FEDORA-2026-0340e84915 bugfix      None                systemd-udev-262.2-1.fc45.x86_64 2026-11-30 01:46:28
+FEDORA-2026-37b304a832 security    Low                       curl-8.21.0-13.fc45.x86_64 2026-12-11 01:33:01
+FEDORA-2026-37b304a832 security    Low                    libcurl-8.21.0-13.fc45.x86_64 2026-12-11 01:33:01
+FEDORA-2026-589138efb1 security    Moderate                 libgcc-16.2.1-3.fc45.x86_64 2026-10-31 18:23:01
+FEDORA-2026-589138efb1 security    Moderate                   libgcc-16.2.1-3.fc45.i686 2026-10-31 18:23:01
+FEDORA-2026-61d65ce769 security    Moderate          openssl-libs-1:4.0.4-1.fc45.x86_64 2026-12-13 01:07:03
+FEDORA-2026-655049a906 security    Moderate           kernel-core-7.3.3-300.fc45.x86_64 2026-11-10 01:06:09
+FEDORA-2026-655049a906 security    Moderate   kernel-modules-core-7.3.3-300.fc45.x86_64 2026-11-10 01:06:09
+FEDORA-2026-679c43d99e security    Important                libzstd-1.6.0-1.fc45.x86_64 2026-11-27 01:37:26
+FEDORA-2026-679c43d99e security    Important                  libzstd-1.6.0-1.fc45.i686 2026-11-27 01:37:26
+FEDORA-2026-679c43d99e security    Important                   zstd-1.6.0-1.fc45.x86_64 2026-11-27 01:37:26
+FEDORA-2026-6dc42a44cc bugfix      None                        dracut-111-5.fc45.x86_64 2026-11-05 00:58:42
+FEDORA-2026-831899478b unspecified None                        glibc-2.44-3.fc45.x86_64 2026-12-16 01:03:44
+FEDORA-2026-831899478b unspecified None                          glibc-2.44-3.fc45.i686 2026-12-16 01:03:44
+FEDORA-2026-831899478b unspecified None                 glibc-common-2.44-3.fc45.x86_64 2026-12-16 01:03:44
+FEDORA-2026-831899478b unspecified None       glibc-minimal-langpack-2.44-3.fc45.x86_64 2026-12-16 01:03:44
+FEDORA-2026-8a290a91c3 unspecified None             cryptsetup-libs-2.8.9-1.fc45.x86_64 2026-11-26 01:56:16
+FEDORA-2026-d811301213 security    Moderate          kernel-core-7.3.11-300.fc45.x86_64 2026-12-25 01:01:24
+FEDORA-2026-d811301213 security    Moderate  kernel-modules-core-7.3.11-300.fc45.x86_64 2026-12-25 01:01:24

@@ -1,0 +1,6 @@
+kernel-core.x86_64 (none):5.14.0-741.22.1.el9_9
+kernel-core.x86_64 (none):5.14.0-741.24.1.el9_9
+openssl-libs.x86_64 1:3.5.9-1.el9_9
+openssl-libs.i686 1:3.5.9-1.el9_9
+vim-minimal.x86_64 2:8.2.2637-43.el9_9
+package python-unversioned-command is not installed
