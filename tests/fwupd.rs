@@ -6,12 +6,22 @@ use std::fs;
 
 use common::{Sandbox, fixture, stdout};
 
-/// A fake fwupdmgr that only answers the exact read-only query tazaa makes.
-fn fwupdmgr(body: &str) -> String {
+/// A fake fwupdmgr that only answers the exact read-only queries tazaa
+/// makes: `updates` runs for `get-updates`, and `get-devices` lists one
+/// device in the given `UpdateState`.
+fn fwupdmgr_with_state(updates: &str, state: u32) -> String {
     format!(
-        r#"[ "$*" = "get-updates --json --no-unreported-check --no-metadata-check" ] || {{ echo "unexpected: $*" >&2; exit 1; }}
-{body}"#
+        r#"case "$*" in
+  "get-updates --json --no-unreported-check --no-metadata-check") {updates} ;;
+  "get-devices --json --no-unreported-check") echo '{{"Devices": [{{"Name": "TPM", "UpdateState": {state}}}]}}' ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac"#
     )
+}
+
+/// As above, with nothing waiting for a reboot (`UpdateState` success).
+fn fwupdmgr(updates: &str) -> String {
+    fwupdmgr_with_state(updates, 2)
 }
 
 #[test]
@@ -58,6 +68,19 @@ fn update_needing_reboot_is_flagged() {
     assert!(sandbox.tazaa(&["refresh"]).status.success());
     let text = stdout(&sandbox.tazaa(&["status"]));
     assert!(text.contains("fwupd: 1 update, reboot needed"), "{text}");
+}
+
+#[test]
+fn deployed_update_waiting_for_reboot_is_flagged() {
+    let sandbox = Sandbox::new("fwupd-deployed");
+    sandbox.fake(
+        "fwupdmgr",
+        &fwupdmgr_with_state(&format!("/bin/cat '{}'", fixture("fwupd-empty.json")), 4),
+    );
+
+    assert!(sandbox.tazaa(&["refresh"]).status.success());
+    let text = stdout(&sandbox.tazaa(&["status"]));
+    assert!(text.contains("fwupd: up to date, reboot needed"), "{text}");
 }
 
 #[test]

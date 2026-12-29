@@ -13,12 +13,16 @@ pub struct Fwupd;
 /// `--json` turns off every interactive prompt (metadata age, unreported
 /// history, reboot); the `--no-*` flags say the same thing explicitly for
 /// versions where `--json` alone did not.
-const ARGS: [&str; 4] = [
+const UPDATES: [&str; 4] = [
     "get-updates",
     "--json",
     "--no-unreported-check",
     "--no-metadata-check",
 ];
+
+/// `get-updates` leaves out a device whose update is already deployed and
+/// waiting for a reboot, so ask for all devices to see that state.
+const DEVICES: [&str; 3] = ["get-devices", "--json", "--no-unreported-check"];
 
 /// fwupdmgr's exit code for "nothing to do", e.g. "No updatable devices" or
 /// "No updates available". Recent versions print `{"Devices": []}` and exit
@@ -39,30 +43,32 @@ impl Source for Fwupd {
     }
 
     fn check(&self) -> Result<Report> {
-        // Accept every ordinary exit code so a failure's JSON `Error` (which
-        // goes to stdout, not stderr) can be reported.
-        let finished = run_allowing("fwupdmgr", &ARGS, &[1, 2, 3, 101])?;
-        interpret(finished.code, &finished.stdout, &finished.stderr)
+        let updates = query(&UPDATES)?;
+        let all = query(&DEVICES)?;
+        Ok(report(&updates, &all))
     }
 }
 
-/// Turn one `fwupdmgr get-updates --json` run into a report.
-fn interpret(code: i32, stdout: &str, stderr: &str) -> Result<Report> {
-    let (items, reboot_required) = match code {
-        0 => parse(stdout)?,
-        EXIT_NOTHING_TO_DO => (Vec::new(), false),
+/// Run one fwupdmgr JSON query and return its device list.
+fn query(args: &[&str]) -> Result<Vec<Value>> {
+    // Accept fwupdmgr's ordinary failure codes too, so a failure's JSON
+    // `Error` (which goes to stdout, not stderr) can be reported.
+    let finished = run_allowing("fwupdmgr", args, &[1, 2, 3, 101])?;
+    devices(args, finished.code, &finished.stdout, &finished.stderr)
+}
+
+/// Interpret one run of `fwupdmgr <args>`: its devices, none when it says
+/// there is nothing to do, or an error explaining why it failed.
+fn devices(args: &[&str], code: i32, stdout: &str, stderr: &str) -> Result<Vec<Value>> {
+    match code {
+        0 => parse(stdout),
+        EXIT_NOTHING_TO_DO => Ok(Vec::new()),
         _ => bail!(
             "`fwupdmgr {}` failed (exit status: {code}): {}",
-            ARGS.join(" "),
+            args.join(" "),
             error_message(stdout, stderr)
         ),
-    };
-    Ok(Report {
-        items,
-        reboot_required,
-        apply_hint: Some("fwupdmgr update".into()),
-        notes: Vec::new(),
-    })
+    }
 }
 
 /// The best explanation of a failure: the JSON `Error.Message` if fwupdmgr
@@ -82,28 +88,29 @@ fn error_message(stdout: &str, stderr: &str) -> String {
         .to_string()
 }
 
-/// Parse `get-updates --json`: one item per device that has releases, plus
-/// whether any of them (or an earlier update) needs a reboot.
-///
-/// fwupd lists every supported device, with a `Releases` array only when
-/// there is something newer, and sorts releases newest first.
-fn parse(stdout: &str) -> Result<(Vec<Item>, bool)> {
-    let json: Value = serde_json::from_str(stdout).context("parsing fwupdmgr JSON output")?;
+/// The `Devices` array of a fwupdmgr JSON document.
+fn parse(stdout: &str) -> Result<Vec<Value>> {
+    let mut json: Value = serde_json::from_str(stdout).context("parsing fwupdmgr JSON output")?;
     if let Some(message) = json.pointer("/Error/Message").and_then(Value::as_str) {
         bail!("fwupdmgr: {message}");
     }
-    let devices = match json.get("Devices") {
-        Some(Value::Array(devices)) => devices.as_slice(),
-        None => &[],
+    match json.get_mut("Devices").map(Value::take) {
+        Some(Value::Array(devices)) => Ok(devices),
+        None => Ok(Vec::new()),
         Some(_) => bail!("fwupdmgr JSON output: `Devices` is not a list"),
-    };
+    }
+}
 
+/// One item per device in `updates` that has releases. A reboot is needed
+/// when one of those devices needs one to install, or when any device in
+/// `all` already has an update deployed and waiting for a reboot.
+///
+/// fwupd lists every supported device, with a `Releases` array only when
+/// there is something newer, and sorts releases newest first.
+fn report(updates: &[Value], all: &[Value]) -> Report {
     let mut items = Vec::new();
-    let mut reboot = false;
-    for device in devices {
-        if update_state_needs_reboot(device) {
-            reboot = true;
-        }
+    let mut reboot = updates.iter().chain(all).any(update_state_needs_reboot);
+    for device in updates {
         let releases = match device.get("Releases") {
             Some(Value::Array(releases)) if !releases.is_empty() => releases,
             _ => continue,
@@ -111,17 +118,18 @@ fn parse(stdout: &str) -> Result<(Vec<Item>, bool)> {
         if has_flag(device, "needs-reboot") || has_flag(device, "needs-shutdown") {
             reboot = true;
         }
-        // A critical fix in a skipped intermediate release still arrives
-        // with the newest one, so any release's urgency counts.
-        let critical = releases.iter().any(|release| {
-            matches!(
-                text(release, "Urgency")
-                    .map(str::to_ascii_lowercase)
-                    .as_deref(),
-                Some("high" | "critical")
-            )
-        });
-        let newest = &releases[0];
+        // A fix in a skipped intermediate release still arrives with the
+        // newest one, so the most urgent release decides.
+        let urgency = releases
+            .iter()
+            .filter_map(|release| text(release, "Urgency"))
+            .filter_map(|urgency| {
+                let rank = URGENCIES
+                    .iter()
+                    .position(|u| urgency.eq_ignore_ascii_case(u))?;
+                Some((rank, URGENCIES[rank]))
+            })
+            .max();
         items.push(Item {
             name: text(device, "Name")
                 .or_else(|| text(device, "Summary"))
@@ -129,19 +137,24 @@ fn parse(stdout: &str) -> Result<(Vec<Item>, bool)> {
                 .unwrap_or("unknown device")
                 .to_string(),
             current: text(device, "Version").map(str::to_string),
-            available: text(newest, "Version").map(str::to_string),
-            severity: if critical {
-                Severity::Critical
-            } else {
-                Severity::Normal
+            available: text(&releases[0], "Version").map(str::to_string),
+            severity: match urgency {
+                Some((_, "high" | "critical")) => Severity::Critical,
+                _ => Severity::Normal,
             },
-            detail: text(newest, "Urgency")
-                .filter(|urgency| *urgency != "unknown")
-                .map(|urgency| format!("{urgency} urgency")),
+            detail: urgency.map(|(_, urgency)| format!("{urgency} urgency")),
         });
     }
-    Ok((items, reboot))
+    Report {
+        items,
+        reboot_required: reboot,
+        apply_hint: Some("fwupdmgr update".into()),
+        notes: Vec::new(),
+    }
 }
+
+/// fwupd's release urgencies, least urgent first.
+const URGENCIES: [&str; 4] = ["low", "medium", "high", "critical"];
 
 /// A non-empty string field.
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -178,9 +191,14 @@ mod tests {
     const EMPTY: &str = include_str!("../../tests/fixtures/fwupd-empty.json");
     const NO_UPDATES: &str = include_str!("../../tests/fixtures/fwupd-no-updates.txt");
 
+    /// The report for a successful `get-updates` and no other devices.
+    fn updates_report(stdout: &str) -> Report {
+        report(&devices(&UPDATES, 0, stdout, "").unwrap(), &[])
+    }
+
     #[test]
     fn captured_output_lists_each_device_with_newest_release() {
-        let report = interpret(0, REAL, "").unwrap();
+        let report = updates_report(REAL);
         let summary: Vec<_> = report
             .items
             .iter()
@@ -219,7 +237,7 @@ mod tests {
 
     #[test]
     fn critical_urgency_and_devices_without_releases() {
-        let report = interpret(0, TWO, "").unwrap();
+        let report = updates_report(TWO);
         assert_eq!(report.items.len(), 2, "keyboard has no releases");
         assert_eq!(report.items[0].name, "USB Hub");
         assert_eq!(report.items[0].severity, Severity::Normal);
@@ -233,8 +251,29 @@ mod tests {
     }
 
     #[test]
+    fn most_urgent_release_decides_even_if_not_newest() {
+        let json = r#"{"Devices": [{"Name": "Dock", "Version": "1", "Releases": [
+            {"Version": "3", "Urgency": "low"},
+            {"Version": "2", "Urgency": "High"},
+            {"Version": "1.5"}
+        ]}]}"#;
+        let item = &updates_report(json).items[0];
+        assert_eq!(item.available.as_deref(), Some("3"));
+        assert_eq!(item.severity, Severity::Critical);
+        assert_eq!(item.detail.as_deref(), Some("high urgency"));
+    }
+
+    #[test]
+    fn release_without_urgency_is_normal_without_detail() {
+        let json = r#"{"Devices": [{"Name": "Dock", "Releases": [{"Version": "2"}]}]}"#;
+        let item = &updates_report(json).items[0];
+        assert_eq!(item.severity, Severity::Normal);
+        assert_eq!(item.detail, None);
+    }
+
+    #[test]
     fn device_needing_reboot_sets_the_flag() {
-        let report = interpret(0, REBOOT, "").unwrap();
+        let report = updates_report(REBOOT);
         assert_eq!(report.items.len(), 1);
         assert_eq!(report.items[0].severity, Severity::Normal);
         assert!(report.reboot_required);
@@ -243,7 +282,7 @@ mod tests {
     #[test]
     fn needs_reboot_flag_on_device_without_update_is_ignored() {
         let json = r#"{"Devices": [{"Name": "TPM", "Flags": ["updatable", "needs-reboot"]}]}"#;
-        let report = interpret(0, json, "").unwrap();
+        let report = updates_report(json);
         assert!(report.items.is_empty());
         assert!(!report.reboot_required);
     }
@@ -252,10 +291,13 @@ mod tests {
     fn deployed_update_waiting_for_reboot_sets_the_flag() {
         for state in ["4", r#""needs-reboot""#] {
             let json = format!(r#"{{"Devices": [{{"Name": "TPM", "UpdateState": {state}}}]}}"#);
-            let report = interpret(0, &json, "").unwrap();
+            let all = devices(&DEVICES, 0, &json, "").unwrap();
+            let report = report(&[], &all);
             assert!(report.items.is_empty());
             assert!(report.reboot_required, "{state}");
         }
+        let all = devices(&DEVICES, 0, r#"{"Devices": [{"UpdateState": 2}]}"#, "").unwrap();
+        assert!(!report(&[], &all).reboot_required);
     }
 
     #[test]
@@ -263,10 +305,12 @@ mod tests {
         for (code, stdout) in [
             (0, EMPTY),
             (0, r#"{"Devices": []}"#),
+            (0, "{}"),
             (2, NO_UPDATES),
             (2, ""),
         ] {
-            let report = interpret(code, stdout, "No updates available").unwrap();
+            let found = devices(&UPDATES, code, stdout, "No updates available").unwrap();
+            let report = report(&found, &found);
             assert!(report.items.is_empty(), "{code} {stdout}");
             assert!(!report.reboot_required);
         }
@@ -275,19 +319,22 @@ mod tests {
     #[test]
     fn failure_reports_json_error_message() {
         let stdout = r#"{"Error": {"Domain": "FwupdError", "Code": 0, "Message": "Failed to connect to daemon"}}"#;
-        let err = interpret(1, stdout, "").unwrap_err().to_string();
+        let err = devices(&UPDATES, 1, stdout, "").unwrap_err().to_string();
         assert!(err.contains("Failed to connect to daemon"), "{err}");
         assert!(err.contains("exit status: 1"), "{err}");
 
-        let err = interpret(1, "", "Permission denied\n")
+        let err = devices(&UPDATES, 1, "", "Permission denied\n")
             .unwrap_err()
             .to_string();
         assert!(err.contains("Permission denied"), "{err}");
+
+        let err = devices(&UPDATES, 0, stdout, "").unwrap_err().to_string();
+        assert!(err.contains("Failed to connect to daemon"), "{err}");
     }
 
     #[test]
     fn malformed_output_is_an_error() {
-        assert!(interpret(0, "Idle…", "").is_err());
-        assert!(interpret(0, r#"{"Devices": 3}"#, "").is_err());
+        assert!(devices(&UPDATES, 0, "Idle…", "").is_err());
+        assert!(devices(&UPDATES, 0, r#"{"Devices": 3}"#, "").is_err());
     }
 }
