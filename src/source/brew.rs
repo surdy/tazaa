@@ -11,10 +11,12 @@
 //! list `outdated_without_sbom`; either way the check silently reports what
 //! it did before.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::{Source, find_program, run_allowing_with_env, run_with_env};
+use super::{Source, find_program, process, run_allowing_with_env, run_with_env};
 use crate::report::{Item, Report, Severity};
 
 /// Options come from `[sources.brew]` in the config file.
@@ -64,8 +66,11 @@ impl Source for Brew {
     fn check(&self) -> Result<Report> {
         self.check_with(|args| match args[0] {
             // `brew vulns` exits 1 whenever it finds something; its JSON is
-            // on stdout either way.
-            "vulns" => run_allowing_with_env("brew", args, &QUIET, &[1]).map(|f| f.stdout),
+            // on stdout either way. A slow scan is stopped a little before
+            // the source's timeout so the updates found are still reported.
+            "vulns" => process::optional(Duration::from_secs(1), || {
+                run_allowing_with_env("brew", args, &QUIET, &[1]).map(|f| f.stdout)
+            }),
             _ => run_with_env("brew", args, &QUIET),
         })
     }

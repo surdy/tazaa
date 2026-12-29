@@ -239,7 +239,8 @@ Notes:
   `(formula, vulnerable: CVE-2026-137992 (high), +5 more)`. Formulae brew
   cannot scan (no supported source URL, or installed without an SBOM) and
   casks are never marked. With an older brew, or when the scan fails (for
-  example offline), the check reports as it did before, with no error.
+  example offline) or would overrun the source's timeout, the check reports
+  as it did before, with no error.
 - `image` reports a new image once it has been downloaded and staged, by
   `rpm-ostree upgrade` or the system's automatic updates. It then says
   "reboot needed".

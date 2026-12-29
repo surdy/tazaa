@@ -34,6 +34,23 @@ pub(crate) fn with_deadline<T>(deadline: Instant, f: impl FnOnce() -> T) -> (T, 
     (result, TIMED_OUT.replace(false))
 }
 
+/// Run `f`, an optional step whose failure the caller shrugs off, with its
+/// commands stopped `margin` before the thread's deadline, and without a
+/// stop counting as the whole check timing out. The margin leaves time to
+/// finish the check, so what was found before the step is still reported.
+pub(crate) fn optional<T>(margin: Duration, f: impl FnOnce() -> T) -> T {
+    let deadline = DEADLINE.get();
+    let timed_out = TIMED_OUT.get();
+    if let Some(deadline) = deadline {
+        let earlier = deadline.checked_sub(margin).unwrap_or(deadline);
+        DEADLINE.set(Some(earlier));
+    }
+    let result = f();
+    DEADLINE.set(deadline);
+    TIMED_OUT.set(timed_out);
+    result
+}
+
 pub(crate) struct Captured {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
@@ -187,6 +204,22 @@ mod tests {
         });
         assert!(gone, "grandchild {grandchild} survived");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn optional_step_stops_early_and_is_not_a_timeout() {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(3);
+        let ((optional, after), timed_out) = with_deadline(deadline, || {
+            let optional = optional(Duration::from_millis(2500), || {
+                capture(sh("/bin/sleep 30"), "sleepy")
+            });
+            (optional, capture(sh("true"), "true"))
+        });
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(optional.is_err());
+        assert!(after.is_ok(), "the check's own deadline is back");
+        assert!(!timed_out);
     }
 
     #[test]

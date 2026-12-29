@@ -139,3 +139,20 @@ fn vulnerability_check_can_be_turned_off() {
         "{text}"
     );
 }
+
+#[test]
+fn a_slow_vulnerability_scan_still_reports_the_updates() {
+    let sandbox = Sandbox::new("brew-vulnerable-slow");
+    fake_brew(&sandbox, "brew-outdated-vulnerable.json", "/bin/sleep 30");
+    sandbox.config("[sources.brew]\ntimeout = \"3s\"\n");
+
+    let started = std::time::Instant::now();
+    let refresh = sandbox.tazaa(&["refresh"]);
+    assert!(refresh.status.success(), "{refresh:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let text = stdout(&sandbox.tazaa(&["status"]));
+    assert!(
+        text.contains("brew: 6 updates (checked just now)"),
+        "{text}"
+    );
+}
