@@ -97,6 +97,52 @@ fn banner_is_silent_when_nothing_is_pending() {
 }
 
 #[test]
+fn banner_does_not_hang_on_a_fifo_in_the_cache() {
+    let sandbox = Sandbox::new("banner-fifo");
+    mixed_cache(&sandbox);
+    let fifo = sandbox.cache_file("stuck");
+    let made = Command::new("mkfifo").arg(&fifo).status();
+    if !made.is_ok_and(|s| s.success()) {
+        eprintln!("skipping: no mkfifo");
+        return;
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tazaa"))
+        .arg("banner")
+        .env("XDG_CACHE_HOME", sandbox.root.join("cache"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("banner blocked on a FIFO in the cache");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("UEFI dbx"));
+}
+
+#[test]
+fn hook_survives_a_failing_binary_under_set_e() {
+    let shell = Shell::new("hook-failing");
+    let rc = shell.rc().display().to_string();
+    let hook = text(&shell.sandbox.tazaa(&["init", "bash"]));
+    fs::write(&rc, format!("set -e\n{hook}echo survived\n")).unwrap();
+    shell.sandbox.remove("tazaa");
+    shell.sandbox.fake("tazaa", "echo oops >&2; exit 2");
+
+    let Some(out) = shell.in_terminal(&format!("--rcfile {rc} -i -c true"), &[]) else {
+        eprintln!("skipping: no `script` to provide a terminal");
+        return;
+    };
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out), "survived\n");
+}
+
+#[test]
 fn banner_succeeds_silently_without_a_home() {
     let out = Command::new(env!("CARGO_BIN_EXE_tazaa"))
         .arg("banner")

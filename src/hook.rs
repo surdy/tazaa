@@ -17,12 +17,14 @@ pub enum Shell {
 /// `$-` contains `i` only in interactive shells; `-t 0`/`-t 1` additionally
 /// require a terminal on both ends, which rules out `bash -i` fed from a pipe
 /// and output captured by another program. The `case` form is POSIX so the
-/// same lines are harmless if sourced by `sh` from a profile.
+/// same lines are harmless if sourced by `sh` from a profile. `command`
+/// skips any alias or function of the same name, and `|| :` keeps a failing
+/// binary (say, an old one without `banner`) from ending a `set -e` rc file.
 const BASH: &str = r#"# tazaa: show pending updates when an interactive shell starts.
 case $- in
   *i*)
     if [ -t 0 ] && [ -t 1 ] && command -v tazaa >/dev/null 2>&1; then
-      tazaa banner 2>/dev/null
+      command tazaa banner 2>/dev/null || :
     fi
     ;;
 esac

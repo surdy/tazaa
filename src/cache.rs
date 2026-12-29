@@ -62,6 +62,7 @@ impl Cache {
 
     /// Every readable entry, sorted by source. Unreadable or half-foreign
     /// files are skipped: the cache is disposable and must never fail a reader.
+    /// Only regular files are opened, so a stray FIFO cannot hang the banner.
     pub fn read_all(&self) -> Vec<CacheEntry> {
         let Ok(dir) = fs::read_dir(&self.dir) else {
             return Vec::new();
@@ -69,7 +70,7 @@ impl Cache {
         let mut entries: Vec<CacheEntry> = dir
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .filter(|p| is_entry_file(p))
+            .filter(|p| is_entry_file(p) && p.is_file())
             .filter_map(|p| fs::read(p).ok())
             .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
             .collect();
