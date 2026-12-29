@@ -48,7 +48,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Refresh => refresh(&cache),
         Command::Status { refresh: live } => {
             if live {
-                refresh(&cache)?;
+                // A failed check is recorded in the cache and shown below, so
+                // the status view itself still succeeds.
+                let _ = refresh(&cache)?;
             }
             print!("{}", status::render(&cache.read_all(), now()));
             Ok(ExitCode::SUCCESS)
