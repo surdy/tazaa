@@ -274,7 +274,10 @@ impl Diagnosis {
         match &self.timer {
             TimerState::NotInstalled(_) => add(
                 Level::Warning,
-                "background timer not installed: nothing refreshes the cache on its own".into(),
+                // As `tazaa install` puts it when it skips the timer.
+                "background timer not installed: a refresh starts only when a new shell finds \
+                 the cache stale"
+                    .into(),
                 "tazaa install",
             ),
             TimerState::Installed {

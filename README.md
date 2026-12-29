@@ -162,11 +162,12 @@ The hook prints the banner only in an interactive shell whose input and
 output are a terminal, so scripts, `scp` and `ssh host command` are not
 affected. To see exactly what it runs, use `tazaa init bash`.
 
-On a machine without a systemd user manager (a container, for example),
-`tazaa install` still writes the units and adds the hook, but reports that
-the timer is not running and exits with status 1. The stale kick described
-below then keeps the cache fresh on its own, and `tazaa uninstall` still
-removes everything.
+`tazaa install --no-timer` adds only the hook. On a machine without a systemd
+user instance (a container, WSL without systemd, some minimal distros)
+`tazaa install` does the same by itself: it says that it skipped the timer
+and succeeds. The stale kick described below then keeps the cache fresh, and
+`tazaa uninstall` still removes everything. If systemd is there but enabling
+the timer fails, `tazaa install` still adds the hook, and exits with status 1.
 
 ## How the cache stays fresh
 

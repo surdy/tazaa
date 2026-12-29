@@ -186,15 +186,70 @@ fn install_adds_timer_and_hook_once_and_uninstall_removes_them() {
 }
 
 #[test]
-fn install_without_systemctl_still_adds_the_hook_and_says_so() {
+fn install_without_systemd_skips_the_timer_and_succeeds() {
+    // No systemctl and no user bus, as in a container.
     let home = Home::new("install-nosystemd");
     home.sandbox.remove("systemctl");
     let out = home.tazaa(&["install"]);
-    assert!(!out.status.success(), "{out:?}");
-    assert!(stderr(&out).contains("systemctl is not on PATH"), "{out:?}");
-    assert!(stderr(&out).contains("still start a refresh"), "{out:?}");
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stderr(&out).contains("skipped the background timer: no systemd user instance"),
+        "{out:?}"
+    );
+    assert!(
+        stdout(&out)
+            .contains("each new shell starts a refresh in the background when the cache is stale"),
+        "{out:?}"
+    );
     assert!(stdout(&out).contains("Added the shell hook"), "{out:?}");
     assert!(home.read("home/.bashrc").contains("' init bash"));
+    assert!(!home.path("config/systemd/user").exists());
+
+    let out = home.tazaa(&["uninstall"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("Removed the shell hook"), "{out:?}");
+}
+
+#[test]
+fn install_no_timer_leaves_systemd_alone() {
+    let home = Home::new("install-no-timer");
+    fs::write(home.path("run/bus"), "").unwrap();
+    let out = home.tazaa(&["install", "--no-timer"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stderr(&out).is_empty(), "{out:?}");
+    assert!(
+        stdout(&out).contains("Skipped the background timer (--no-timer)"),
+        "{out:?}"
+    );
+    assert!(stdout(&out).contains("Added the shell hook"), "{out:?}");
+    assert_eq!(home.read("systemctl.log"), "");
+    assert!(!home.path("config/systemd/user").exists());
+
+    // Units from an earlier install are left, and said to be.
+    assert!(home.tazaa(&["install"]).status.success());
+    let out = home.tazaa(&["install", "--no-timer"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("still in"), "{out:?}");
+    assert!(
+        home.path("config/systemd/user/tazaa-refresh.timer")
+            .exists()
+    );
+}
+
+#[test]
+fn install_fails_when_systemd_is_there_but_enabling_fails() {
+    let home = Home::new("install-enable-fails");
+    fs::write(home.path("run/bus"), "").unwrap();
+    home.sandbox.fake(
+        "systemctl",
+        "echo 'Failed to enable unit: Access denied' >&2; exit 1",
+    );
+    let out = home.tazaa(&["install"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr(&out).contains("Access denied"), "{out:?}");
+    assert!(stderr(&out).contains("the timer is not running"), "{out:?}");
+    // The hook is added all the same.
+    assert!(stdout(&out).contains("Added the shell hook"), "{out:?}");
 }
 
 #[test]
@@ -219,6 +274,21 @@ fn uninstall_without_systemctl_removes_everything_and_succeeds() {
             .exists()
     );
     assert_eq!(home.read("home/.bashrc"), "export A=1\n");
+}
+
+#[test]
+fn uninstall_without_systemd_removes_the_timers_link() {
+    let home = Home::new("uninstall-wants");
+    assert!(home.tazaa(&["install"]).status.success());
+    // What `systemctl enable` makes.
+    let wants = home.path("config/systemd/user/timers.target.wants");
+    fs::create_dir_all(&wants).unwrap();
+    std::os::unix::fs::symlink("../tazaa-refresh.timer", wants.join("tazaa-refresh.timer"))
+        .unwrap();
+    home.sandbox.remove("systemctl");
+    let out = home.tazaa(&["uninstall"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!wants.join("tazaa-refresh.timer").is_symlink(), "{out:?}");
 }
 
 #[test]

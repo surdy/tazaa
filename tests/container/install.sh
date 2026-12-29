@@ -10,7 +10,9 @@
 # moving the binary away must leave that shell silent, and `tazaa doctor`
 # must say why. The README's commands are quoted in the comments below;
 # keep the two in step. The container has no systemd, so this also covers
-# install and uninstall without a user manager. Needs no network.
+# install and uninstall without a user manager, which must succeed: first
+# with no systemctl, then with one that fails as it does on WSL without
+# systemd. Needs no network.
 #
 # Usage: tests/container/install.sh   (CONTAINER_ENGINE=docker to use docker)
 set -eu
@@ -65,17 +67,14 @@ echo "$out" | grep -q "^apt: up to date" || fail "expected the apt source in the
 
 # README, Show the banner in every new shell:
 #   tazaa install
-status=0
-out=$(as_user "tazaa install" 2>&1) || status=$?
+out=$(as_user "tazaa install" 2>&1) || fail "tazaa install failed without systemd: $out"
 echo "$out"
-# No systemd user manager here: the units and the hook are still written,
-# and the exit status says the timer is not running.
-[ "$status" = 1 ] || fail "expected exit status 1 without systemd, got $status"
-echo "$out" | grep -q "the timer is not running" || fail "expected the timer note"
+# No systemd user manager here: the timer is skipped, says so and says what
+# refreshes instead, and the hook is added.
+echo "$out" | grep -q "skipped the background timer: no systemd user instance is reachable" || fail "expected the skipped-timer warning"
+echo "$out" | grep -q "each new shell starts a refresh in the background when the cache is stale" || fail "expected the fallback"
 echo "$out" | grep -q "Added the shell hook to $rc" || fail "expected the hook to be added"
-[ -f "$units/tazaa-refresh.service" ] || fail "no service unit"
-[ -f "$units/tazaa-refresh.timer" ] || fail "no timer unit"
-grep -q "^ExecStart=\"/home/tester/.local/bin/tazaa\" refresh$" "$units/tazaa-refresh.service" || fail "service does not run the binary on PATH"
+[ ! -e "$units" ] || fail "units written without systemd"
 # The hook runs the binary by its full path (q is a single quote).
 q=$(printf "\047")
 exe=/home/tester/.local/bin/tazaa
@@ -131,6 +130,30 @@ cmp /tmp/bashrc.orig "$rc" || fail "~/.bashrc is not back to what it was"
 [ ! -e "$units/tazaa-refresh.service" ] || fail "service unit left behind"
 [ ! -e "$units/tazaa-refresh.timer" ] || fail "timer unit left behind"
 [ "$(session)" = "$before" ] || fail "the shell is not back to what it was"
+
+# systemctl installed but systemd not running, as on WSL without systemd:
+# the same as no systemctl at all.
+cat > /usr/local/bin/systemctl <<EOF
+#!/bin/sh
+echo "System has not been booted with systemd as init system (PID 1). Cannot operate." >&2
+exit 1
+EOF
+chmod +x /usr/local/bin/systemctl
+out=$(as_user "tazaa install" 2>&1) || fail "tazaa install failed with systemctl but no systemd: $out"
+echo "$out"
+echo "$out" | grep -q "skipped the background timer: no systemd user instance is reachable (systemd is not running" || fail "expected the skipped-timer warning"
+[ ! -e "$units/tazaa-refresh.service" ] || fail "service unit left without systemd"
+[ ! -e "$units/tazaa-refresh.timer" ] || fail "timer unit left without systemd"
+out=$(as_user "tazaa uninstall" 2>&1) || fail "tazaa uninstall failed with systemctl but no systemd: $out"
+echo "$out"
+cmp /tmp/bashrc.orig "$rc" || fail "~/.bashrc is not back to what it was"
+# And with units from elsewhere (a copied home, say), uninstall still
+# removes them and succeeds.
+as_user "mkdir -p $units && touch $units/tazaa-refresh.timer $units/tazaa-refresh.service"
+out=$(as_user "tazaa uninstall" 2>&1) || fail "tazaa uninstall of leftover units failed: $out"
+echo "$out"
+echo "$out" | grep -q "systemd is not running, so there is no timer to stop" || fail "expected the no-systemd note"
+[ ! -e "$units/tazaa-refresh.timer" ] || fail "timer unit left behind"
 echo PASS
 '
 

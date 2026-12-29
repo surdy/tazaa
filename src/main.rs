@@ -60,7 +60,12 @@ enum Command {
     },
     /// Refresh in the background with a systemd user timer, and add the
     /// shell hook to ~/.bashrc
-    Install,
+    Install {
+        /// Only add the shell hook; shells then refresh a stale cache
+        /// themselves. Implied when there is no systemd user instance.
+        #[arg(long)]
+        no_timer: bool,
+    },
     /// Remove the timer, its service and the shell hook added by `install`
     Uninstall,
 }
@@ -92,7 +97,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             print!("{}", hook::snippet(shell, hook::self_path().as_deref()));
             return Ok(ExitCode::SUCCESS);
         }
-        Command::Install => return install::install(),
+        Command::Install { no_timer } => return install::install(no_timer),
         Command::Uninstall => return install::uninstall(),
         _ => {}
     }
@@ -120,7 +125,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Banner
         | Command::Init { .. }
         | Command::Apt { .. }
-        | Command::Install
+        | Command::Install { .. }
         | Command::Uninstall => {
             unreachable!("handled above")
         }

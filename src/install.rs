@@ -10,6 +10,11 @@
 //! falls back to spawning the refresh itself. Running `install` again from
 //! the new location rewrites the units.
 //!
+//! With `--no-timer`, or without a systemd user instance to enable the timer
+//! in (a container, WSL without systemd), only the hook is added and
+//! `install` still succeeds: the banner's stale kick, spawned directly, then
+//! keeps the cache fresh. Only a failure with systemd present is an error.
+//!
 //! The hook is one line between marker comments, so re-running `install`
 //! updates it in place and `uninstall` removes exactly those lines. It too
 //! runs the binary by its absolute path (see [`crate::hook::self_path`] for
@@ -381,7 +386,112 @@ impl Steps {
     }
 }
 
-pub fn install() -> Result<ExitCode> {
+/// Whether there is a user bus to reach a systemd user instance through.
+fn user_bus() -> bool {
+    std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists())
+}
+
+/// Whether systemd runs this machine (`sd_booted()`'s test). Asked only
+/// after `systemctl` failed without a user bus, to tell a machine with
+/// `systemctl` installed but no systemd (WSL without systemd, a container)
+/// from a real failure.
+fn systemd_booted() -> bool {
+    Path::new("/run/systemd/system").is_dir()
+}
+
+/// Why there is no systemd user instance to give the timer to, if there is
+/// none: no `systemctl` and no user bus (a container, say).
+fn no_user_manager() -> Option<&'static str> {
+    (!user_bus() && crate::source::find_program("systemctl").is_none())
+        .then_some("no systemd user instance is reachable (no systemctl and no user bus)")
+}
+
+/// What runs the refresh when there is no timer: the banner's stale kick.
+const WITHOUT_TIMER: &str = "Without the timer, each new shell starts a refresh in the \
+    background when the cache is stale; `tazaa refresh` runs one now.";
+
+/// What happened to the timer.
+enum TimerOutcome {
+    Enabled,
+    Skipped,
+    Failed,
+}
+
+/// Write the units and enable the timer, unless `no_timer` or there is no
+/// systemd user instance to enable it in; both of those are fine.
+fn install_timer(exe: &Path, no_timer: bool, steps: &mut Steps) -> Result<TimerOutcome> {
+    let dir = unit_dir()?;
+    let service = dir.join(SERVICE);
+    let timer = dir.join(TIMER);
+    let skip = |why: Option<&str>| {
+        match why {
+            Some(why) => eprintln!("tazaa: skipped the background timer: {why}"),
+            None => println!("Skipped the background timer (--no-timer)"),
+        }
+        println!("{WITHOUT_TIMER}");
+        if timer.exists() || service.exists() {
+            println!(
+                "The units from an earlier `tazaa install` are still in {}; `tazaa uninstall` removes them.",
+                dir.display()
+            );
+        }
+        Ok(TimerOutcome::Skipped)
+    };
+    if no_timer {
+        return skip(None);
+    }
+    if let Some(why) = no_user_manager() {
+        return skip(Some(why));
+    }
+
+    let env = kept_env();
+    let mut written = Vec::new();
+    for (path, text) in [(&service, service_unit(exe, &env)), (&timer, timer_unit())] {
+        match write_unit(path, &text) {
+            Ok(what) => {
+                if what == "Wrote" {
+                    written.push(path);
+                }
+                println!("{what} {}", path.display());
+            }
+            Err(err) => {
+                steps.run("", Err(err));
+                return Ok(TimerOutcome::Failed);
+            }
+        }
+    }
+    let enabled = systemctl(&["daemon-reload"])
+        .and_then(|()| systemctl(&["enable", "--now", TIMER]))
+        .and_then(|()| systemctl(&["start", "--no-block", SERVICE]));
+    match enabled {
+        Ok(()) => {
+            println!("Enabled {TIMER} (soon after login, then hourly) and started a first refresh");
+            Ok(TimerOutcome::Enabled)
+        }
+        // systemctl is there, but systemd is not (WSL without systemd):
+        // the same as having no systemctl. The units just written are of
+        // no use to anything.
+        Err(err) if !user_bus() && !systemd_booted() => {
+            for path in written {
+                let _ = fs::remove_file(path);
+                println!("Removed {} again", path.display());
+            }
+            skip(Some(&format!(
+                "no systemd user instance is reachable (systemd is not running: {err:#})"
+            )))
+        }
+        Err(err) => {
+            steps.run("", Err(err));
+            eprintln!(
+                "tazaa: the timer is not running; shells still start a refresh when the cache is stale"
+            );
+            Ok(TimerOutcome::Failed)
+        }
+    }
+}
+
+/// `tazaa install`; `no_timer` leaves out the systemd timer.
+pub fn install(no_timer: bool) -> Result<ExitCode> {
     let exe = std::env::current_exe().context("finding this binary")?;
     let exe = fs::canonicalize(&exe).unwrap_or(exe);
     // The hook keeps a symlink to this binary as it is, so that upgrading
@@ -397,38 +507,9 @@ pub fn install() -> Result<ExitCode> {
         }
     }
     let hook_text = hook_exe.to_str().unwrap_or_default();
-    let dir = unit_dir()?;
     let rc = rc_file()?;
-    let env = kept_env();
     let mut steps = Steps { failed: false };
-
-    let service = dir.join(SERVICE);
-    let timer = dir.join(TIMER);
-    let mut units_ok = true;
-    for (path, text) in [(&service, service_unit(&exe, &env)), (&timer, timer_unit())] {
-        match write_unit(path, &text) {
-            Ok(what) => println!("{what} {}", path.display()),
-            Err(err) => {
-                units_ok = false;
-                steps.run("", Err(err));
-            }
-        }
-    }
-    if units_ok {
-        let enabled = systemctl(&["daemon-reload"])
-            .and_then(|()| systemctl(&["enable", "--now", TIMER]))
-            .and_then(|()| systemctl(&["start", "--no-block", SERVICE]));
-        let warn = enabled.is_err();
-        steps.run(
-            &format!("Enabled {TIMER} (soon after login, then hourly) and started a first refresh"),
-            enabled,
-        );
-        if warn {
-            eprintln!(
-                "tazaa: the timer is not running; shells still start a refresh when the cache is stale"
-            );
-        }
-    }
+    let timer = install_timer(&exe, no_timer, &mut steps)?;
 
     let hook = (|| -> Result<HookChange> {
         let text = match fs::read_to_string(&rc) {
@@ -455,7 +536,14 @@ pub fn install() -> Result<ExitCode> {
         Err(err) => steps.run("", Err(err)),
     }
 
-    if hook_exe == exe {
+    let skipped = matches!(timer, TimerOutcome::Skipped);
+    if skipped {
+        println!(
+            "The shell hook runs this binary by its full path: {}\n\
+             If you move or delete it, shells start silently; run `tazaa install` again from the new place.",
+            hook_exe.display()
+        );
+    } else if hook_exe == exe {
         println!(
             "The timer and the shell hook run this binary by its full path: {}",
             exe.display()
@@ -467,9 +555,11 @@ pub fn install() -> Result<ExitCode> {
             exe.display()
         );
     }
-    println!(
-        "If you move or delete it, both skip their runs quietly; run `tazaa install` again from the new place."
-    );
+    if !skipped {
+        println!(
+            "If you move or delete it, both skip their runs quietly; run `tazaa install` again from the new place."
+        );
+    }
     match crate::source::find_program("tazaa") {
         None => println!(
             "Note: `tazaa` is not on your PATH. The banner works anyway; to type `tazaa`, \
@@ -496,22 +586,44 @@ pub fn uninstall() -> Result<ExitCode> {
     // that could have loaded the units (a container, say), so there is
     // nothing to stop. With a bus, a missing systemctl is still an error:
     // the timer may be running.
-    let bus =
-        std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists());
-    let systemd = bus || crate::source::find_program("systemctl").is_some();
+    let mut systemd = no_user_manager().is_none();
     if had_units && !systemd {
         println!("No systemctl and no user bus, so there is no timer to stop");
     }
 
+    // A failure with neither a user bus nor systemd running (WSL without
+    // systemd) means there is no timer to stop either. Returns whether
+    // systemd is still worth asking.
+    let stop = |what: &str, args: &[&str], steps: &mut Steps| match systemctl(args) {
+        Err(_) if !user_bus() && !systemd_booted() => {
+            println!("systemd is not running, so there is no timer to stop");
+            false
+        }
+        result => {
+            steps.run(what, result);
+            true
+        }
+    };
     if systemd && timer.exists() {
-        steps.run(
+        systemd = stop(
             &format!("Disabled and stopped {TIMER}"),
-            systemctl(&["disable", "--now", TIMER]),
+            &["disable", "--now", TIMER],
+            &mut steps,
         );
     }
     if systemd && service.exists() {
         // A refresh it started may still be running.
-        steps.run(&format!("Stopped {SERVICE}"), systemctl(&["stop", SERVICE]));
+        systemd = stop(
+            &format!("Stopped {SERVICE}"),
+            &["stop", SERVICE],
+            &mut steps,
+        );
+    }
+    // `disable` removes the timer's link; without systemd, do it here, or
+    // a user manager started later would find it dangling.
+    let wants = dir.join("timers.target.wants").join(TIMER);
+    if wants.is_symlink() && fs::remove_file(&wants).is_ok() {
+        println!("Removed {}", wants.display());
     }
     for path in [&timer, &service] {
         match fs::remove_file(path) {
