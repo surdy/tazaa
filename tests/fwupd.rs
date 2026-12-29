@@ -58,7 +58,7 @@ fn firmware_updates_are_listed_per_device() {
 }
 
 #[test]
-fn update_needing_reboot_is_flagged() {
+fn update_that_reboots_to_apply_is_not_a_pending_reboot() {
     let sandbox = Sandbox::new("fwupd-reboot");
     sandbox.fake(
         "fwupdmgr",
@@ -67,7 +67,8 @@ fn update_needing_reboot_is_flagged() {
 
     assert!(sandbox.tazaa(&["refresh"]).status.success());
     let text = stdout(&sandbox.tazaa(&["status"]));
-    assert!(text.contains("fwupd: 1 update, reboot needed"), "{text}");
+    assert!(text.contains("fwupd: 1 update (checked"), "{text}");
+    assert!(text.contains("reboots to apply"), "{text}");
 }
 
 #[test]

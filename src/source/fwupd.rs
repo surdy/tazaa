@@ -111,22 +111,21 @@ fn parse(stdout: &str) -> Result<Vec<Value>> {
 }
 
 /// One item per device in `updates` that has releases. A reboot is needed
-/// when one of those devices needs one to install, or when any device in
-/// `all` already has an update deployed and waiting for a reboot.
+/// only when a device already has an update deployed and waiting for one;
+/// an update that will need a reboot once installed just says so in its
+/// detail, because nothing is waiting on the user to reboot yet.
 ///
 /// fwupd lists every supported device, with a `Releases` array only when
 /// there is something newer, and sorts releases newest first.
 fn report(updates: &[Value], all: &[Value]) -> Report {
     let mut items = Vec::new();
-    let mut reboot = updates.iter().chain(all).any(update_state_needs_reboot);
+    let reboot = updates.iter().chain(all).any(update_state_needs_reboot);
     for device in updates {
         let releases = match device.get("Releases") {
             Some(Value::Array(releases)) if !releases.is_empty() => releases,
             _ => continue,
         };
-        if has_flag(device, "needs-reboot") || has_flag(device, "needs-shutdown") {
-            reboot = true;
-        }
+        let restarts = has_flag(device, "needs-reboot") || has_flag(device, "needs-shutdown");
         // A fix in a skipped intermediate release still arrives with the
         // newest one, so the most urgent release decides.
         let urgency = releases
@@ -151,7 +150,12 @@ fn report(updates: &[Value], all: &[Value]) -> Report {
                 Some((_, "high" | "critical")) => Severity::Critical,
                 _ => Severity::Normal,
             },
-            detail: urgency.map(|(_, urgency)| format!("{urgency} urgency")),
+            detail: match (urgency, restarts) {
+                (Some((_, urgency)), true) => Some(format!("{urgency} urgency, reboots to apply")),
+                (Some((_, urgency)), false) => Some(format!("{urgency} urgency")),
+                (None, true) => Some("reboots to apply".to_string()),
+                (None, false) => None,
+            },
         });
     }
     Report {
@@ -238,9 +242,9 @@ mod tests {
                 ),
             ]
         );
-        assert_eq!(report.items[0].detail.as_deref(), Some("low urgency"));
-        // UEFI capsule and Secure Boot database updates apply at boot.
-        assert!(report.reboot_required);
+        // UEFI capsule and Secure Boot database updates apply at boot, but
+        // nothing is installed yet, so no reboot is pending.
+        assert!(!report.reboot_required);
         assert_eq!(report.apply_hint.as_deref(), Some("fwupdmgr update"));
     }
 
@@ -281,11 +285,18 @@ mod tests {
     }
 
     #[test]
-    fn device_needing_reboot_sets_the_flag() {
+    fn update_that_reboots_to_apply_says_so_without_flagging_a_reboot() {
         let report = updates_report(REBOOT);
         assert_eq!(report.items.len(), 1);
         assert_eq!(report.items[0].severity, Severity::Normal);
-        assert!(report.reboot_required);
+        assert!(
+            report.items[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .ends_with("reboots to apply")
+        );
+        assert!(!report.reboot_required);
     }
 
     #[test]
