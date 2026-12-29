@@ -25,13 +25,13 @@ use crate::report::{CacheEntry, Outcome};
 use crate::source::{self, Source, process};
 
 /// The systemd user units `tazaa install` writes.
-// TODO(#4): keep in step with the names `tazaa install` actually uses.
+// Keep in step with the names `tazaa install` uses (`src/install.rs`).
 pub const TIMER_UNIT: &str = "tazaa-refresh.timer";
 pub const SERVICE_UNIT: &str = "tazaa-refresh.service";
 /// Text whose presence in a shell rc file means the hook is installed: the
 /// `eval "$(tazaa init bash)"` line, or the pasted snippet's own call (not
 /// just any mention of `tazaa banner`, such as an alias).
-// TODO(#4): keep in step with the hook block `tazaa install` writes.
+// Keep in step with the hook block `tazaa install` writes.
 const HOOK_MARKERS: [&str; 2] = ["tazaa init", "command tazaa banner"];
 /// Rc files bash reads at startup, relative to the home directory.
 const RC_FILES: [&str; 3] = [".bashrc", ".bash_profile", ".profile"];

@@ -182,8 +182,10 @@ pub fn kick_if_stale() {
 /// The interval of every source that may run, by id. Building the sources
 /// only reads their options; nothing is detected or run.
 fn intervals(config: &Config) -> HashMap<&'static str, Duration> {
-    let sources = crate::source::all(config)
-        .or_else(|_| crate::source::all(&Config::default()))
+    // Plugins included: discovering them only lists a directory.
+    let sources = crate::source::with_plugins(config)
+        .or_else(|_| crate::source::with_plugins(&Config::default()))
+        .map(|(sources, _skipped)| sources)
         .unwrap_or_default();
     sources
         .iter()
