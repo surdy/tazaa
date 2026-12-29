@@ -51,12 +51,9 @@ pub fn all(config: &Config) -> Result<Vec<Box<dyn Source>>> {
     ])
 }
 
-/// Why plugin files were skipped, one message each.
-pub type Skipped = Vec<String>;
-
 /// [`all`] followed by the user's plugins, and why any plugin files were
 /// skipped (for `refresh` to report; never for the banner).
-pub fn with_plugins(config: &Config) -> Result<(Vec<Box<dyn Source>>, Skipped)> {
+pub fn with_plugins(config: &Config) -> Result<(Vec<Box<dyn Source>>, plugin::Skipped)> {
     let mut sources = all(config)?;
     let builtin: Vec<&str> = sources.iter().map(|s| s.id()).collect();
     let found = plugin::discover(config, &builtin)?;

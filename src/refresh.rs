@@ -25,7 +25,7 @@ const GRACE: Duration = Duration::from_secs(5);
 /// Refresh every configured source. Returns whether all checks succeeded.
 pub fn refresh(cache: &Cache, config: &Config, force: bool) -> Result<bool> {
     let (sources, skipped) = source::with_plugins(config)?;
-    for reason in skipped {
+    for reason in skipped.messages {
         eprintln!("tazaa: {reason}");
     }
     // A plugin that was removed leaves no source behind to clean up after it.

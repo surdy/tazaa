@@ -176,12 +176,24 @@ fn unusable_files_are_skipped_with_a_reason_in_refresh_only() {
     ] {
         assert!(err.contains(expected), "{err}");
     }
-    assert!(!err.contains("hidden") && !err.contains("good~"), "{err}");
+    assert!(err.contains("plugin .hidden skipped: hidden"), "{err}");
+    assert!(
+        err.contains("plugin good~ skipped: looks like a backup"),
+        "{err}"
+    );
     assert!(sandbox.cache_file("good").exists());
     for id in ["plain", "flatpak", "twin"] {
         assert!(!sandbox.cache_file(id).exists(), "{id}");
     }
     assert!(stdout(&sandbox.tazaa(&["banner"])).is_empty());
+
+    // A config table for a plugin that cannot run is not a typo, and does
+    // not stop the other sources.
+    sandbox.config("[sources.plain]\nenabled = false\n\n[sources.twin]\ninterval = \"1h\"\n");
+    let refresh = sandbox.tazaa(&["refresh", "--force"]);
+    assert!(refresh.status.success(), "{refresh:?}");
+    assert!(stderr(&refresh).contains("plain.sh skipped: not executable"));
+    assert!(sandbox.cache_file("good").exists());
 
     // A directory anyone can write to is not trusted at all.
     fs::set_permissions(providers(&sandbox), fs::Permissions::from_mode(0o777)).unwrap();
@@ -199,6 +211,12 @@ fn hostile_output_is_cleaned_and_capped() {
         "evil",
         r#"printf '%s\n' '{"items": [{"name": "a\u001b]0;owned\u0007b\u001b[2J", "detail": "d\r\u001b[31m"}], "notes": ["n\u001b[1A"], "apply_hint": "run\u001b[K me"}'"#,
     );
+    // Its failure message comes from stderr, which is just as untrusted.
+    plugin(
+        &sandbox,
+        "loud",
+        r#"printf '\033]0;owned\007\033[2Jbroken\n' >&2; exit 1"#,
+    );
     // 2 MiB of output, built with shell builtins only.
     plugin(
         &sandbox,
@@ -206,10 +224,19 @@ fn hostile_output_is_cleaned_and_capped() {
         "s=x; i=0; while [ $i -lt 21 ]; do s=$s$s; i=$((i+1)); done; echo \"$s\"",
     );
 
-    sandbox.tazaa(&["refresh"]);
+    let refresh = sandbox.tazaa(&["refresh"]);
+    let err = stderr(&refresh);
+    assert!(err.contains("loud: `"), "{err}");
+    assert!(err.contains("]0;owned[2Jbroken"), "{err}");
     let status = stdout(&sandbox.tazaa(&["status"]));
     let banner = stdout(&sandbox.tazaa(&["banner"]));
-    for text in [&status, &banner, &cache(&sandbox, "evil")] {
+    for text in [
+        &status,
+        &banner,
+        &err,
+        &cache(&sandbox, "evil"),
+        &cache(&sandbox, "loud"),
+    ] {
         assert!(
             !text.contains('\u{1b}') && !text.contains('\u{7}'),
             "{text:?}"

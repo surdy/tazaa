@@ -66,7 +66,9 @@ impl Source for Plugin {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         // Run directly, never through a shell, under the refresh's deadline.
-        let stdout = super::run_with_env(&self.path, &[], &env)?;
+        // Its stderr becomes the message, which is printed and cached.
+        let stdout = super::run_with_env(&self.path, &[], &env)
+            .map_err(|e| anyhow!("{}", clean(&format!("{e:#}"), MAX_NOTE)))?;
         parse(&stdout)
     }
 }
@@ -75,7 +77,16 @@ impl Source for Plugin {
 #[derive(Default)]
 pub struct Discovery {
     pub plugins: Vec<Plugin>,
-    pub skipped: Vec<String>,
+    pub skipped: Skipped,
+}
+
+#[derive(Default)]
+pub struct Skipped {
+    /// One line per file (or the directory) that was not run, saying why.
+    pub messages: Vec<String>,
+    /// Ids of plugin files that were not run, so that their config tables are
+    /// not mistaken for typos (which would stop every source).
+    pub ids: Vec<String>,
 }
 
 /// Every runnable plugin in [`dir`], configured from its `[sources.<id>]`
@@ -86,17 +97,7 @@ pub fn discover(config: &Config, taken: &[&str]) -> Result<Discovery> {
 
 fn discover_in(dir: &Path, config: &Config, taken: &[&str], uid: u32) -> Result<Discovery> {
     let mut found = Discovery::default();
-    let Ok(meta) = fs::metadata(dir) else {
-        return Ok(found);
-    };
-    if let Some(reason) = untrusted(&meta, uid) {
-        found.skipped.push(format!(
-            "plugins in {} skipped: the directory {reason}",
-            dir.display()
-        ));
-        return Ok(found);
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
+    let (Ok(meta), Ok(entries)) = (fs::metadata(dir), fs::read_dir(dir)) else {
         return Ok(found);
     };
     let mut names: Vec<_> = entries
@@ -104,54 +105,63 @@ fn discover_in(dir: &Path, config: &Config, taken: &[&str], uid: u32) -> Result<
         .map(|e| e.file_name())
         .collect();
     names.sort();
+    let dir_problem = untrusted(&meta, uid);
+    if let Some(reason) = &dir_problem {
+        found.skipped.messages.push(format!(
+            "plugins in {} skipped: the directory {reason}",
+            clean(&dir.to_string_lossy(), MAX_NOTE)
+        ));
+    }
 
     // id -> paths claiming it, so every party to a collision is skipped.
     let mut candidates: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for name in names {
         let path = dir.join(&name);
-        let shown = name.to_string_lossy();
-        let Some(name) = name.to_str() else {
+        // File names are untrusted text too.
+        let shown = clean(&name.to_string_lossy(), MAX_FIELD);
+        let mut skip = |reason: &str| {
             found
                 .skipped
-                .push(format!("plugin {shown} skipped: the name is not UTF-8"));
+                .messages
+                .push(format!("plugin {shown} skipped: {reason}"))
+        };
+        let Some(name) = name.to_str() else {
+            skip("the name is not UTF-8");
             continue;
         };
-        if name.starts_with('.') || is_backup(name) {
-            // Silently: editors and package managers leave these around.
+        if name.starts_with('.') {
+            skip("hidden");
             continue;
         }
-        let skip = |reason: String| format!("plugin {name} skipped: {reason}");
+        if is_backup(name) {
+            skip("looks like a backup or leftover file");
+            continue;
+        }
         let Some(id) = id_for(name) else {
-            found.skipped.push(skip(format!(
+            skip(&format!(
                 "the name must be lowercase letters, digits, `-` and `_` \
                  (at most {MAX_ID}), with one optional extension"
-            )));
+            ));
             continue;
         };
-        // Follows a symlink: what runs is the target, so the target is checked.
-        let meta = match fs::metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) => {
-                found.skipped.push(skip(err.to_string()));
-                continue;
-            }
-        };
-        if !meta.is_file() {
-            found.skipped.push(skip("not a regular file".into()));
-            continue;
-        }
-        if meta.permissions().mode() & 0o111 == 0 {
-            found.skipped.push(skip("not executable".into()));
-            continue;
-        }
-        if let Some(reason) = untrusted(&meta, uid) {
-            found.skipped.push(skip(format!("the file {reason}")));
-            continue;
-        }
         if taken.contains(&id.as_str()) {
-            found
-                .skipped
-                .push(skip(format!("`{id}` is the name of a built-in source")));
+            skip(&format!("`{id}` is the name of a built-in source"));
+            continue;
+        }
+        if dir_problem.is_some() {
+            found.skipped.ids.push(id);
+            continue;
+        }
+        // Follows a symlink: what runs is the target, so the target is checked.
+        let problem = match fs::metadata(&path) {
+            Err(err) => Some(err.to_string()),
+            Ok(meta) if !meta.is_file() => Some("not a regular file".into()),
+            Ok(meta) if meta.permissions().mode() & 0o111 == 0 => Some("not executable".into()),
+            Ok(meta) => untrusted(&meta, uid).map(|reason| format!("the file {reason}")),
+        };
+        if let Some(problem) = problem {
+            skip(&problem);
+            found.skipped.ids.push(id);
             continue;
         }
         candidates.entry(id).or_default().push(path);
@@ -164,12 +174,13 @@ fn discover_in(dir: &Path, config: &Config, taken: &[&str], uid: u32) -> Result<
                 let files: Vec<_> = paths
                     .iter()
                     .filter_map(|p| p.file_name())
-                    .map(|n| n.to_string_lossy())
+                    .map(|n| n.to_string_lossy().into_owned())
                     .collect();
-                found.skipped.push(format!(
+                found.skipped.messages.push(format!(
                     "plugins {} skipped: they share the id `{id}`",
                     files.join(", ")
                 ));
+                found.skipped.ids.push(id);
                 continue;
             }
         };
@@ -523,7 +534,7 @@ mod tests {
         let found = discover_in(&dir, &config, &["flatpak"], uid).unwrap();
         let ids: Vec<_> = found.plugins.iter().map(|p| p.id).collect();
         assert_eq!(ids, ["good"]);
-        let skipped = found.skipped.join("\n");
+        let skipped = found.skipped.messages.join("\n");
         for expected in [
             "open.sh skipped: the file is writable by everyone",
             "plain.sh skipped: not executable",
@@ -532,20 +543,31 @@ mod tests {
         ] {
             assert!(skipped.contains(expected), "{skipped}");
         }
+        assert!(skipped.contains(".hidden skipped: hidden"), "{skipped}");
         assert!(
-            !skipped.contains("hidden") && !skipped.contains('~'),
+            skipped.contains("good.sh~ skipped: looks like a backup"),
             "{skipped}"
         );
+        let mut reserved = found.skipped.ids.clone();
+        reserved.sort();
+        assert_eq!(reserved, ["open", "plain", "twin"]);
 
         // Someone else's files are not run.
         let found = discover_in(&dir, &config, &[], uid + 1).unwrap();
         assert!(found.plugins.is_empty());
-        assert!(found.skipped[0].contains("is not owned by you"));
+        assert!(
+            found
+                .skipped
+                .messages
+                .join("\n")
+                .contains("is not owned by you")
+        );
 
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
         let found = discover_in(&dir, &config, &[], uid).unwrap();
         assert!(found.plugins.is_empty());
-        assert!(found.skipped[0].contains("the directory is writable by everyone"));
+        assert!(found.skipped.messages[0].contains("the directory is writable by everyone"));
+        assert!(found.skipped.ids.contains(&"good".to_string()));
         fs::remove_dir_all(dir).unwrap();
     }
 }

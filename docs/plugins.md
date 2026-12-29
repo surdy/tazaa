@@ -15,11 +15,11 @@ The file name without one extension is the plugin's id: `rustup.sh` is
 It must be lowercase letters, digits, `-` and `_` (at most 64).
 
 `tazaa refresh` skips, and says why on stderr, files that are not executable,
-have an invalid id, reuse a built-in id (`flatpak`, `brew`, `image`, `fwupd`,
-`apt`, ...) or share an id with another plugin (all of them are skipped).
-Hidden files and editor or package-manager leftovers (`~`, `#name#`, `.bak`,
-`.old`, `.orig`, `.rej`, `.swp`, `.tmp`, `.rpmnew`, `.rpmsave`, `.dpkg-*`)
-are ignored silently. The banner never shows any of this.
+are hidden, look like editor or package-manager leftovers (`~`, `#name#`,
+`.bak`, `.old`, `.orig`, `.rej`, `.swp`, `.tmp`, `.rpmnew`, `.rpmsave`,
+`.dpkg-*`), have an invalid id, reuse a built-in id (`flatpak`, `brew`,
+`image`, `fwupd`, `apt`, ...) or share an id with another plugin (all of them
+are skipped). The banner never shows any of this.
 
 ## Running
 
@@ -30,7 +30,8 @@ forgotten at the next refresh.
 
 - Exit 0 and a valid report on stdout: a successful check.
 - Non-zero exit: a failed check; the first non-empty line of stderr is the
-  message shown by `tazaa status`.
+  message shown by `tazaa status` (control characters removed, at most 500
+  characters).
 - Invalid output, or no output: a failed check naming the problem.
 
 A failing plugin affects no other source.
@@ -90,7 +91,7 @@ channels = "stable nightly"   # the plugin sees TAZAA_OPT_CHANNELS
 ```
 
 Keys may only use letters, digits, `_` and `-`. A table for an id that is
-neither built in nor installed is reported as a typo.
+neither built in nor present in `providers.d` is reported as a typo.
 
 ## Security
 
