@@ -131,6 +131,7 @@ impl RefreshLock {
 /// `tazaa refresh`: check what is due, unless another refresh is already
 /// doing so. Returns whether every check passed (true when skipped).
 pub fn refresh(cache: &Cache, config: &Config, force: bool) -> Result<bool> {
+    crate::source::process::stop_on_signal()?;
     let Some(lock) = RefreshLock::try_acquire(cache)? else {
         // Silent under the timer and the kick; a short note for a person.
         if std::io::stdout().is_terminal() {
@@ -147,6 +148,7 @@ pub fn refresh(cache: &Cache, config: &Config, force: bool) -> Result<bool> {
 /// finish, then check everything. Returns false when the wait ran out and
 /// nothing was checked, so the caller can say the cache may be behind.
 pub fn refresh_for_status(cache: &Cache, config: &Config) -> Result<bool> {
+    crate::source::process::stop_on_signal()?;
     let lock = match RefreshLock::try_acquire(cache)? {
         Some(lock) => lock,
         None => {

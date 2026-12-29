@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
 
@@ -74,6 +75,7 @@ impl Cache {
 /// Replace `dir/name` atomically: write a temporary file beside it, then
 /// rename it over the target, so a reader sees the old bytes or the new.
 pub fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let _writing = writing();
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let target = dir.join(name);
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
@@ -88,6 +90,14 @@ pub fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result.with_context(|| format!("writing {}", target.display()))
+}
+
+static WRITING: Mutex<()> = Mutex::new(());
+
+/// Held while [`write_atomic`] runs, so a refresh that is told to stop can
+/// wait for a write under way rather than leave its temporary file behind.
+pub(crate) fn writing() -> MutexGuard<'static, ()> {
+    WRITING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn is_entry_file(path: &Path) -> bool {

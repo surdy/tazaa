@@ -7,12 +7,17 @@
 //! threading a timeout through their own code. A source that starts commands
 //! from threads of its own does not inherit the deadline; the refresh's
 //! watchdog still records it as timed out, but cannot kill those commands.
+//!
+//! The same groups keep the terminal's Ctrl-C from reaching the commands, so
+//! a refresh calls [`stop_on_signal`] first: every group still running is
+//! listed in [`GROUPS`], and SIGINT, SIGTERM or SIGHUP kills them all before
+//! tazaa itself dies of that signal.
 
 use std::cell::Cell;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,6 +56,91 @@ pub(crate) fn optional<T>(margin: Duration, f: impl FnOnce() -> T) -> T {
     result
 }
 
+/// The process group of every command started by [`capture`] that may still
+/// be running. A command is spawned while holding the lock, so a signal never
+/// falls between its spawn and its listing; the signal thread keeps the lock
+/// until the process dies, so nothing is started after the kill.
+static GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+fn groups() -> MutexGuard<'static, Vec<i32>> {
+    GROUPS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Removes a group from [`GROUPS`] when its command is done with. That is
+/// after the leader is reaped and its output collected, so helpers that
+/// still hold the output open are killed too; their membership keeps the
+/// group id from being reused meanwhile.
+struct Listed(i32);
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        groups().retain(|&g| g != self.0);
+    }
+}
+
+/// The signals that stop a refresh: Ctrl-C, `systemctl stop`, a closed
+/// terminal.
+const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+/// Kill every running command's group when tazaa is told to stop, then die
+/// of the same signal, so the shell reports 130 for Ctrl-C and systemd sees
+/// a clean stop. The refresh lock is an `flock`, released by the kernel as
+/// the process dies.
+///
+/// Must be called before any other thread exists: the signals are blocked
+/// here, every later thread inherits that, and one thread of its own waits
+/// for them with `sigwait`, so its work is ordinary code rather than a
+/// signal handler. [`capture`] unblocks them again in each command, which
+/// would otherwise inherit the block. A signal that was ignored
+/// when tazaa started (`nohup`, a background job) stays ignored.
+pub(crate) fn stop_on_signal() -> Result<()> {
+    // SAFETY: plain libc calls on a sigset_t we own.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in STOP_SIGNALS {
+            libc::sigaddset(&mut set, sig);
+        }
+        let err = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        if err != 0 {
+            return Err(std::io::Error::from_raw_os_error(err)).context("blocking signals");
+        }
+        set
+    };
+    thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            let mut sig: libc::c_int = 0;
+            // SAFETY: waits on the set built above.
+            while unsafe { libc::sigwait(&set, &mut sig) } != 0 {}
+            stop(sig)
+        })
+        .context("starting the signal thread")?;
+    Ok(())
+}
+
+fn stop(sig: libc::c_int) -> ! {
+    let groups = groups();
+    for &group in groups.iter() {
+        // SAFETY: a negative pid addresses the group.
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+    }
+    // Let a cache write under way finish, so no temporary file is left.
+    let _writing = crate::cache::writing();
+    // SAFETY: restore the default action and let it take this thread.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, sig);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::raise(sig);
+    }
+    std::process::exit(128 + sig)
+}
+
 pub(crate) struct Captured {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
@@ -64,15 +154,30 @@ pub(crate) fn capture(mut command: Command, shown: &str) -> Result<Captured> {
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return stopped(shown, "was not started");
     }
-    let mut child = command
+    let mut listed = groups();
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // A group of its own, so a timeout can stop helpers it spawned too.
         // It also keeps the command off the terminal, which it must not use.
-        .process_group(0)
+        .process_group(0);
+    // SAFETY: only an async-signal-safe call between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+            Ok(())
+        });
+    }
+    let mut child = command
         .spawn()
         .with_context(|| format!("running `{shown}`"))?;
+    let group = i32::try_from(child.id()).context("process id out of range")?;
+    listed.push(group);
+    drop(listed);
+    let _listed = Listed(group);
     let stdout = reader(child.stdout.take());
     let stderr = reader(child.stderr.take());
 
@@ -146,14 +251,10 @@ fn kill(child: &mut Child) {
 }
 
 fn kill_group(leader: u32) {
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    const SIGKILL: i32 = 9;
     if let Ok(pgid) = i32::try_from(leader) {
         // SAFETY: plain syscall wrapper; a negative pid addresses the group.
         unsafe {
-            kill(-pgid, SIGKILL);
+            libc::kill(-pgid, libc::SIGKILL);
         }
     }
 }
