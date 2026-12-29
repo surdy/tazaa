@@ -1,4 +1,6 @@
+mod banner;
 mod cache;
+mod hook;
 mod report;
 mod source;
 mod status;
@@ -30,6 +32,13 @@ enum Command {
     },
     /// Check every source and update the cache
     Refresh,
+    /// Print the compact login banner from the cache; silent when clean
+    Banner,
+    /// Print the shell hook that shows the banner, e.g. `eval "$(tazaa init bash)"`
+    Init {
+        #[arg(value_enum)]
+        shell: hook::Shell,
+    },
 }
 
 fn main() -> ExitCode {
@@ -43,8 +52,21 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
+    let command = cli.command.unwrap_or(Command::Status { refresh: false });
+    // These two must work, and stay quiet, even without a usable cache location.
+    match command {
+        Command::Banner => {
+            banner::print();
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Init { shell } => {
+            print!("{}", hook::snippet(shell));
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
     let cache = Cache::default_location()?;
-    match cli.command.unwrap_or(Command::Status { refresh: false }) {
+    match command {
         Command::Refresh => refresh(&cache),
         Command::Status { refresh: live } => {
             if live {
@@ -55,6 +77,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             print!("{}", status::render(&cache.read_all(), now()));
             Ok(ExitCode::SUCCESS)
         }
+        Command::Banner | Command::Init { .. } => unreachable!("handled above"),
     }
 }
 

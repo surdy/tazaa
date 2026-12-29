@@ -1,0 +1,275 @@
+//! End-to-end runs of `tazaa banner` and the bash hook against cache files
+//! written by hand, so every kind of source report can be exercised.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use common::{Sandbox, stdout};
+
+fn write_cache(sandbox: &Sandbox, source: &str, json: &str) {
+    let path = sandbox.cache_file(source);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, json).unwrap();
+}
+
+fn ok(source: &str, report: &str) -> String {
+    format!(
+        r#"{{"source": "{source}", "checked_at": 1, "duration_ms": 1, "status": "ok", "report": {report}}}"#
+    )
+}
+
+/// A cache with something of every kind: plain updates, critical updates,
+/// a reboot, a clean source and a failed check.
+fn mixed_cache(sandbox: &Sandbox) {
+    write_cache(
+        sandbox,
+        "flatpak",
+        &ok(
+            "flatpak",
+            r#"{"items": [{"name": "org.example.App"}, {"name": "org.example.Tool"}]}"#,
+        ),
+    );
+    write_cache(
+        sandbox,
+        "fwupd",
+        &ok(
+            "fwupd",
+            r#"{"items": [{"name": "UEFI dbx", "severity": "critical"}, {"name": "Touchpad"}]}"#,
+        ),
+    );
+    write_cache(
+        sandbox,
+        "rpm-ostree",
+        &ok("rpm-ostree", r#"{"items": [], "reboot_required": true}"#),
+    );
+    write_cache(sandbox, "brew", &ok("brew", r#"{"items": []}"#));
+    write_cache(
+        sandbox,
+        "dnf",
+        r#"{"source": "dnf", "checked_at": 1, "duration_ms": 1, "status": "error", "message": "no network"}"#,
+    );
+}
+
+#[test]
+fn banner_lists_pending_sources() {
+    let sandbox = Sandbox::new("banner-mixed");
+    mixed_cache(&sandbox);
+
+    let out = sandbox.tazaa(&["banner"]);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(
+        stdout(&out),
+        "Updates pending (run `tazaa` for details):\n\
+         \x20 flatpak     2 updates\n\
+         \x20 fwupd       2 updates, 1 critical: UEFI dbx\n\
+         \x20 rpm-ostree  reboot needed\n"
+    );
+}
+
+#[test]
+fn banner_is_silent_when_nothing_is_pending() {
+    let sandbox = Sandbox::new("banner-clean");
+
+    // Missing cache directory.
+    let out = sandbox.tazaa(&["banner"]);
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+
+    // Empty directory, then only clean, failed and corrupt entries.
+    fs::create_dir_all(sandbox.root.join("cache/tazaa")).unwrap();
+    let out = sandbox.tazaa(&["banner"]);
+    assert!(out.status.success() && out.stdout.is_empty());
+
+    write_cache(&sandbox, "brew", &ok("brew", r#"{"items": []}"#));
+    write_cache(
+        &sandbox,
+        "dnf",
+        r#"{"source": "dnf", "checked_at": 1, "duration_ms": 1, "status": "error", "message": "x"}"#,
+    );
+    write_cache(&sandbox, "junk", "{not json");
+    let out = sandbox.tazaa(&["banner"]);
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+}
+
+#[test]
+fn banner_succeeds_silently_without_a_home() {
+    let out = Command::new(env!("CARGO_BIN_EXE_tazaa"))
+        .arg("banner")
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+}
+
+#[test]
+fn banner_has_no_colour_when_piped() {
+    let sandbox = Sandbox::new("banner-pipe");
+    mixed_cache(&sandbox);
+    assert!(!stdout(&sandbox.tazaa(&["banner"])).contains('\x1b'));
+}
+
+#[test]
+fn init_prints_a_bash_hook() {
+    let sandbox = Sandbox::new("init");
+    let out = sandbox.tazaa(&["init", "bash"]);
+    assert!(out.status.success());
+    let text = stdout(&out);
+    assert!(text.contains("tazaa banner"), "{text}");
+    let check = Command::new(bash())
+        .args(["-n", "-c", &text])
+        .status()
+        .unwrap();
+    assert!(check.success(), "hook is not valid bash: {text}");
+}
+
+// --- the hook, run by real bash ---------------------------------------------
+
+/// A home directory whose `.bashrc` installs the hook the documented way,
+/// with the tazaa binary on PATH and a cache that has something to show.
+struct Shell {
+    sandbox: Sandbox,
+}
+
+impl Shell {
+    fn new(name: &str) -> Self {
+        let sandbox = Sandbox::new(name);
+        mixed_cache(&sandbox);
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_tazaa"), sandbox.root.join("bin/tazaa"))
+            .unwrap();
+        fs::create_dir_all(sandbox.root.join("home")).unwrap();
+        fs::write(
+            sandbox.root.join("home/.bashrc"),
+            "eval \"$(tazaa init bash 2>/dev/null)\"\n",
+        )
+        .unwrap();
+        Self { sandbox }
+    }
+
+    fn rc(&self) -> PathBuf {
+        self.sandbox.root.join("home/.bashrc")
+    }
+
+    /// Bash with this home, PATH and cache, plus any extra environment.
+    fn command(&self, program: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .env_clear()
+            .env("HOME", self.sandbox.root.join("home"))
+            .env("PATH", self.sandbox.root.join("bin"))
+            .env("XDG_CACHE_HOME", self.sandbox.root.join("cache"))
+            .env("SHELL", bash())
+            .env("TERM", "dumb")
+            .envs(env.iter().copied())
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    /// Run a bash command line inside a pseudo-terminal, or `None` when
+    /// util-linux `script` is not available to provide one.
+    fn in_terminal(&self, bash_args: &str, env: &[(&str, &str)]) -> Option<Output> {
+        // Looked up on the test runner's own PATH, not the sandbox's.
+        let path = std::env::var_os("PATH")?;
+        let script = std::env::split_paths(&path)
+            .map(|dir| dir.join("script"))
+            .find(|p| p.is_file())?;
+        let line = format!("{} {bash_args}", bash().display());
+        Some(
+            self.command(&script, &["-q", "-e", "-c", &line, "/dev/null"], env)
+                .output()
+                .unwrap(),
+        )
+    }
+}
+
+fn bash() -> PathBuf {
+    ["/usr/bin/bash", "/bin/bash"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+        .expect("bash is needed for the hook tests")
+}
+
+fn text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).replace('\r', "")
+}
+
+#[test]
+fn hook_shows_banner_in_interactive_terminal() {
+    let shell = Shell::new("hook-tty");
+    let rc = shell.rc().display().to_string();
+    let Some(out) = shell.in_terminal(&format!("--rcfile {rc} -i -c true"), &[]) else {
+        eprintln!("skipping: no `script` to provide a terminal");
+        return;
+    };
+    assert!(out.status.success(), "{out:?}");
+    let shown = text(&out);
+    assert!(shown.contains("Updates pending"), "{shown:?}");
+    assert!(shown.contains("UEFI dbx"), "{shown:?}");
+    // On a terminal the critical part is coloured...
+    assert!(
+        shown.contains("\x1b[1;31m1 critical: UEFI dbx"),
+        "{shown:?}"
+    );
+
+    // ...unless NO_COLOR is set.
+    let out = shell
+        .in_terminal(&format!("--rcfile {rc} -i -c true"), &[("NO_COLOR", "1")])
+        .unwrap();
+    let shown = text(&out);
+    assert!(shown.contains("1 critical: UEFI dbx"), "{shown:?}");
+    assert!(!shown.contains('\x1b'), "{shown:?}");
+}
+
+#[test]
+fn hook_is_silent_in_non_interactive_shells() {
+    let shell = Shell::new("hook-script");
+    let rc = shell.rc().display().to_string();
+
+    // A script: bash only reads the rc file through BASH_ENV, and is not
+    // interactive, even when it has a terminal.
+    if let Some(out) = shell.in_terminal("-c true", &[("BASH_ENV", &rc)]) {
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(text(&out), "");
+    }
+
+    // scp and `ssh host cmd`: sshd runs `bash -c` with pipes, and bash
+    // sources ~/.bashrc for it. Emulated here with BASH_ENV.
+    let out = shell
+        .command(&bash(), &["-c", "echo -n payload"], &[("BASH_ENV", &rc)])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out), "payload");
+    assert!(out.stderr.is_empty(), "{out:?}");
+
+    // Interactive, but without a terminal (e.g. `bash -i` fed by a pipe).
+    let out = shell
+        .command(&bash(), &["--rcfile", &rc, "-i", "-c", "true"], &[])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out), "");
+}
+
+#[test]
+fn hook_is_harmless_without_the_binary() {
+    let shell = Shell::new("hook-missing");
+    let rc = shell.rc().display().to_string();
+    // Keep the rc file's hook, but take tazaa off PATH.
+    let hook = text(&shell.sandbox.tazaa(&["init", "bash"]));
+    fs::write(&rc, hook).unwrap();
+    shell.sandbox.remove("tazaa");
+
+    let Some(out) = shell.in_terminal(&format!("--rcfile {rc} -i -c true"), &[]) else {
+        eprintln!("skipping: no `script` to provide a terminal");
+        return;
+    };
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out), "");
+}
