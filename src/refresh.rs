@@ -50,13 +50,24 @@ fn is_fresh(entry: &CacheEntry, interval: Duration, now: u64) -> bool {
 
 struct Done {
     index: usize,
-    result: Result<Report>,
-    timed_out: bool,
+    step: Step,
     elapsed: Duration,
 }
 
+enum Step {
+    /// Detection found the source does not apply here.
+    NotApplicable,
+    /// Checked within its interval; nothing to do.
+    Fresh,
+    Checked {
+        result: Result<Report>,
+        timed_out: bool,
+    },
+}
+
 /// Run the due checks on threads of their own and record each result as it
-/// arrives, so one slow source never holds back another.
+/// arrives, so one slow source never holds back another. Detection runs on
+/// the source's thread too, under the same timeout, in case it is slow.
 fn check_all(
     cache: &Cache,
     jobs: Vec<(Box<dyn Source>, Settings)>,
@@ -74,37 +85,54 @@ fn check_all(
 
     for (index, (source, settings)) in jobs.into_iter().enumerate() {
         let id = source.id();
-        let applies = match settings.enabled {
-            Enabled::Never => false,
-            Enabled::Always => true,
-            Enabled::Auto => source.detect(),
-        };
-        if !applies {
+        if settings.enabled == Enabled::Never {
             cache.remove(id);
             continue;
         }
-        if !force
+        let fresh = !force
             && cached
                 .get(id)
-                .is_some_and(|e| is_fresh(e, settings.interval, crate::now()))
-        {
-            continue;
-        }
+                .is_some_and(|e| is_fresh(e, settings.interval, crate::now()));
         let started = Instant::now();
         let tx = tx.clone();
         let deadline = started + settings.timeout;
         thread::Builder::new()
             .name(format!("check-{id}"))
             .spawn(move || {
-                let (result, timed_out) = process::with_deadline(deadline, || {
-                    panic::catch_unwind(AssertUnwindSafe(|| source.check()))
-                        .unwrap_or_else(|_| Err(anyhow!("the check crashed")))
+                let (step, timed_out) = process::with_deadline(deadline, || {
+                    panic::catch_unwind(AssertUnwindSafe(|| {
+                        // Detect even when fresh, so a source that stopped
+                        // applying is forgotten promptly.
+                        if settings.enabled == Enabled::Auto && !source.detect() {
+                            Step::NotApplicable
+                        } else if fresh {
+                            Step::Fresh
+                        } else {
+                            Step::Checked {
+                                result: source.check(),
+                                timed_out: false,
+                            }
+                        }
+                    }))
+                    .unwrap_or_else(|_| Step::Checked {
+                        result: Err(anyhow!("the check crashed")),
+                        timed_out: false,
+                    })
                 });
+                let elapsed = started.elapsed();
+                let step = match step {
+                    Step::Checked { result, .. } => Step::Checked {
+                        result,
+                        // Late counts as timed out even if no command had to
+                        // be stopped, e.g. slow parsing after the last one.
+                        timed_out: timed_out || elapsed > settings.timeout,
+                    },
+                    other => other,
+                };
                 let _ = tx.send(Done {
                     index,
-                    result,
-                    timed_out,
-                    elapsed: started.elapsed(),
+                    step,
+                    elapsed,
                 });
             })?;
         running.insert(index, (id, settings.timeout, started));
@@ -141,7 +169,15 @@ fn check_all(
         let Some((id, timeout, _)) = running.remove(&done.index) else {
             continue;
         };
-        let result = match (done.timed_out, done.result) {
+        let (result, timed_out) = match done.step {
+            Step::NotApplicable => {
+                cache.remove(id);
+                continue;
+            }
+            Step::Fresh => continue,
+            Step::Checked { result, timed_out } => (result, timed_out),
+        };
+        let result = match (timed_out, result) {
             (false, result) => result,
             (true, Err(err)) => Err(anyhow!(
                 "timed out after {}: {err:#}",
@@ -181,12 +217,17 @@ mod tests {
     use crate::report::Item;
     use std::path::PathBuf;
 
-    /// A test-only source whose check runs a shell script through `run`, or
-    /// spins without running anything.
+    /// A test-only source whose check runs a shell script through `run`, and
+    /// can be made slow in places no kill reaches.
+    #[derive(Default)]
     struct Script {
         id: &'static str,
         script: &'static str,
+        /// Before running the script.
         spin: Option<Duration>,
+        /// After running the script.
+        spin_after: Option<Duration>,
+        slow_detect: Option<Duration>,
     }
 
     impl Source for Script {
@@ -194,6 +235,9 @@ mod tests {
             self.id
         }
         fn detect(&self) -> bool {
+            if let Some(spin) = self.slow_detect {
+                thread::sleep(spin);
+            }
             true
         }
         fn check(&self) -> Result<Report> {
@@ -201,6 +245,9 @@ mod tests {
                 thread::sleep(spin);
             }
             let out = source::run("/bin/sh", &["-c", self.script])?;
+            if let Some(spin) = self.spin_after {
+                thread::sleep(spin);
+            }
             Ok(Report {
                 items: out
                     .lines()
@@ -222,7 +269,7 @@ mod tests {
             Box::new(Script {
                 id,
                 script,
-                spin: None,
+                ..Script::default()
             }),
             Settings {
                 enabled: Enabled::Auto,
@@ -279,29 +326,66 @@ mod tests {
     #[test]
     fn watchdog_records_a_check_stuck_outside_any_command() {
         let (cache, dir) = cache("stuck");
-        let stuck = Script {
-            id: "stuck",
+        for (name, stuck) in [
+            (
+                "check",
+                Script {
+                    id: "stuck",
+                    script: "true",
+                    spin: Some(Duration::from_secs(30)),
+                    ..Script::default()
+                },
+            ),
+            (
+                "detect",
+                Script {
+                    id: "stuck",
+                    script: "true",
+                    slow_detect: Some(Duration::from_secs(30)),
+                    ..Script::default()
+                },
+            ),
+        ] {
+            let (_, settings) = job("stuck", "", 200);
+            let started = Instant::now();
+            let ok = check_all(
+                &cache,
+                vec![(Box::new(stuck), settings), job("quick", "true", 10_000)],
+                true,
+                Duration::from_millis(200),
+            )
+            .unwrap();
+            assert!(!ok, "{name}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{name}");
+            assert_eq!(
+                outcome(&cache, "stuck"),
+                Outcome::Error {
+                    message: "timed out after 200ms".into()
+                },
+                "{name}"
+            );
+            assert!(matches!(outcome(&cache, "quick"), Outcome::Ok { .. }));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn check_that_finishes_late_counts_as_timed_out() {
+        let (cache, dir) = cache("late");
+        let late = Script {
+            id: "late",
             script: "true",
-            spin: Some(Duration::from_secs(30)),
+            spin_after: Some(Duration::from_millis(600)),
+            ..Script::default()
         };
-        let (_, settings) = job("stuck", "", 200);
-        let started = Instant::now();
-        let ok = check_all(
-            &cache,
-            vec![(Box::new(stuck), settings), job("quick", "true", 10_000)],
-            false,
-            Duration::from_millis(200),
-        )
-        .unwrap();
-        assert!(!ok);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        let (_, settings) = job("late", "", 300);
+        assert!(!check_all(&cache, vec![(Box::new(late), settings)], false, GRACE).unwrap());
         assert_eq!(
-            outcome(&cache, "stuck"),
+            outcome(&cache, "late"),
             Outcome::Error {
-                message: "timed out after 200ms".into()
+                message: "timed out after 300ms".into()
             }
         );
-        assert!(matches!(outcome(&cache, "quick"), Outcome::Ok { .. }));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
