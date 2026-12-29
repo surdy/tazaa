@@ -448,8 +448,8 @@ mod tests {
             job("b", "echo x", 10_000)
         ]));
         let first = Seen::load(&cache);
-        let since = first.item_since("a", "pkg").unwrap();
-        assert!(first.item_since("b", "x").is_some());
+        let since = first.named_since("a", "pkg").unwrap();
+        assert!(first.named_since("b", "x").is_some());
         // Backdate it so a later sighting would be told apart.
         let mut backdated = Seen::default();
         backdated.observe("a", &report_of(&cache, "a"), since - 100, None);
@@ -462,15 +462,15 @@ mod tests {
             job("b", "echo x", 10_000)
         ]));
         let seen = Seen::load(&cache);
-        assert_eq!(seen.item_since("a", "pkg"), Some(since - 100));
-        assert_eq!(seen.item_since("b", "x"), Some(since - 100));
+        assert_eq!(seen.named_since("a", "pkg"), Some(since - 100));
+        assert_eq!(seen.named_since("b", "x"), Some(since - 100));
 
         // A source whose cache file is gone is forgotten.
         cache.remove("b");
         assert!(run(vec![job("a", "echo pkg", 10_000)]));
         let seen = Seen::load(&cache);
-        assert_eq!(seen.item_since("a", "pkg"), Some(since - 100));
-        assert_eq!(seen.item_since("b", "x"), None);
+        assert_eq!(seen.named_since("a", "pkg"), Some(since - 100));
+        assert_eq!(seen.named_since("b", "x"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

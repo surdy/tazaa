@@ -64,7 +64,8 @@
 //! The clock starts when a refresh first sees the item (or the reboot), not
 //! when the update was published, so right after the first refresh nothing
 //! is old. It keeps running while the item stays pending, even as newer
-//! versions of it arrive, and starts again once it has been applied; see
+//! versions of it arrive, and starts again once it has been applied (or
+//! its installed version changes, an update short of the newest); see
 //! [`crate::seen`] for the details.
 //!
 //! # Adding a rule kind
@@ -164,7 +165,7 @@ pub fn evaluate(entries: Vec<CacheEntry>, rules: &Rules, seen: &Seen, now: u64) 
                 for item in &mut report.items {
                     let pending = rules
                         .pending_longer_than
-                        .and_then(|_| age(seen.item_since(&entry.source, &item.name)));
+                        .and_then(|_| age(seen.item_since(&entry.source, item)));
                     let reason = if item.severity == Severity::Critical {
                         Some(Reason::Source)
                     } else if let Some(w) = rules.watching(&entry.source, &item.name) {

@@ -77,16 +77,25 @@ fn seen(sandbox: &Sandbox) -> serde_json::Value {
 }
 
 fn item_since(sandbox: &Sandbox, name: &str) -> Option<u64> {
-    seen(sandbox)["sources"]["fake"]["items"][name].as_u64()
+    let seen = seen(sandbox);
+    let items = seen["sources"]["fake"]["items"].as_array()?;
+    let item = items.iter().find(|i| i["name"] == name)?;
+    item["since"].as_u64()
 }
 
-/// Write the record by hand: these items first seen `days_ago`, and a
+/// Write the record by hand: these items (installed at version 0, as
+/// [`reports`] says) first seen `days_ago`, and a
 /// reboot first seen `reboot_days_ago` (in no known boot).
 fn backdate(sandbox: &Sandbox, items: &[(&str, u64)], reboot_days_ago: Option<u64>) {
     let now = now();
     let items: Vec<String> = items
         .iter()
-        .map(|(n, days)| format!(r#""{n}": {}"#, now - days * DAY))
+        .map(|(n, days)| {
+            format!(
+                r#"{{"name": "{n}", "current": "0", "since": {}}}"#,
+                now - days * DAY
+            )
+        })
         .collect();
     let reboot = reboot_days_ago
         .map(|days| format!(r#", "reboot": {{"since": {}}}"#, now - days * DAY))
@@ -94,7 +103,7 @@ fn backdate(sandbox: &Sandbox, items: &[(&str, u64)], reboot_days_ago: Option<u6
     fs::write(
         seen_file(sandbox),
         format!(
-            r#"{{"sources": {{"fake": {{"items": {{{}}}{reboot}}}}}}}"#,
+            r#"{{"sources": {{"fake": {{"items": [{}]{reboot}}}}}}}"#,
             items.join(", ")
         ),
     )
@@ -258,6 +267,36 @@ fn a_failed_check_keeps_the_record() {
         text.contains("reboot needed (critical: pending 20 days)"),
         "{text}"
     );
+}
+
+#[test]
+fn critical_items_also_say_how_long_they_have_waited() {
+    let sandbox = sandbox("age-overlap", &format!("{RULES}watchlist = [\"tool\"]\n"));
+    reports(&sandbox, &["tool"], "1", false);
+    refresh(&sandbox);
+    backdate(&sandbox, &[("tool", 30)], None);
+    let text = status(&sandbox);
+    assert!(
+        text.contains("critical: watchlist \"tool\", pending 30 days"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_update_applied_short_of_the_newest_starts_a_fresh_clock() {
+    let sandbox = sandbox("age-partial", RULES);
+    reports(&sandbox, &["app"], "2", false);
+    refresh(&sandbox);
+    backdate(&sandbox, &[("app", 30)], None);
+    assert!(status(&sandbox).contains("critical: pending 30 days"));
+    // Version 2 was installed, and 3 is out by the next check.
+    fs::write(
+        sandbox.root.join("report.json"),
+        r#"{"items": [{"name": "app", "current": "2", "available": "3"}]}"#,
+    )
+    .unwrap();
+    refresh(&sandbox);
+    assert!(!status(&sandbox).contains("critical"));
 }
 
 #[test]

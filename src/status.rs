@@ -64,10 +64,15 @@ pub fn render(entries: &[Evaluated], now: u64, colour: bool) -> String {
                             None => writeln!(out, "  {line}"),
                         },
                         Some(reason) => {
-                            let why = match reason {
+                            let mut why = match reason {
                                 Reason::Source => format!("marked by {source}"),
                                 other => clean(&other.to_string()),
                             };
+                            let old = age.filter(|a| a.as_secs() >= 86_400);
+                            if let (Some(age), false) = (old, matches!(reason, Reason::Pending(_)))
+                            {
+                                let _ = write!(why, ", pending {}", long_age(age));
+                            }
                             writeln!(
                                 out,
                                 "{} {line}  {}",

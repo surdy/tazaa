@@ -21,11 +21,15 @@
 //!   first time gets the current time, an item still pending keeps its time,
 //!   and an item no longer pending is dropped. So an item that goes away (it
 //!   was applied) and later comes back starts a fresh clock.
-//! - Items are keyed by name only, not by version: a package that stays
-//!   pending while its available version moves on keeps its first-seen time.
-//!   The rule is there to say "you have not updated this in N days"; an app
-//!   that ships every week would never trip it if each release restarted the
-//!   clock, and those are exactly the updates that pile up unnoticed.
+//! - Items are keyed by name and installed (`current`) version, not by the
+//!   version on offer: a package that stays pending while its available
+//!   version moves on keeps its first-seen time. The rule is there to say
+//!   "you have not updated this in N days"; an app that ships every week
+//!   would never trip it if each release restarted the clock, and those are
+//!   exactly the updates that pile up unnoticed. When the installed version
+//!   changes, the user did update (just not to the newest), so the clock
+//!   starts again; the installed version also tells apart two items of one
+//!   name, such as a flatpak in two installations at different versions.
 //! - A failed or timed-out check leaves the record alone: the items are
 //!   most likely still pending.
 //! - A source that is gone (no longer detected, disabled, plugin removed)
@@ -42,7 +46,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{self, Cache};
-use crate::report::Report;
+use crate::report::{Item, Report};
 
 const FILE: &str = ".first-seen.json";
 
@@ -58,11 +62,25 @@ pub struct Seen {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct SourceSeen {
-    /// Item name -> seconds since the Unix epoch it was first seen pending.
     #[serde(default)]
-    items: BTreeMap<String, u64>,
+    items: Vec<ItemSeen>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reboot: Option<RebootSeen>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ItemSeen {
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current: Option<String>,
+    /// Seconds since the Unix epoch it was first seen pending.
+    since: u64,
+}
+
+impl ItemSeen {
+    fn is(&self, item: &Item) -> bool {
+        self.name == item.name && self.current == item.current
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,13 +127,23 @@ impl Seen {
     /// Take in a successful check of `source` made at `now`.
     pub fn observe(&mut self, source: &str, report: &Report, now: u64, boot_id: Option<&str>) {
         let old = self.sources.remove(source).unwrap_or_default();
-        let mut items = BTreeMap::new();
+        let mut items: Vec<ItemSeen> = Vec::new();
         for item in &report.items {
-            let since = old.items.get(&item.name).copied().unwrap_or(now);
-            // Two items of one name (say, a flatpak in two installations)
-            // share the older time.
-            let entry = items.entry(item.name.clone()).or_insert(since);
-            *entry = (*entry).min(since);
+            // Items alike in name and installed version cannot be told
+            // apart, so they share one clock.
+            if items.iter().any(|seen| seen.is(item)) {
+                continue;
+            }
+            let since = old
+                .items
+                .iter()
+                .find(|seen| seen.is(item))
+                .map_or(now, |seen| seen.since);
+            items.push(ItemSeen {
+                name: item.name.clone(),
+                current: item.current.clone(),
+                since,
+            });
         }
         let reboot = report.reboot_required.then(|| match old.reboot {
             Some(seen) if !rebooted_since(&seen, boot_id) => seen,
@@ -139,8 +167,22 @@ impl Seen {
     }
 
     /// When this item of this source was first seen pending.
-    pub fn item_since(&self, source: &str, name: &str) -> Option<u64> {
-        self.sources.get(source)?.items.get(name).copied()
+    pub fn item_since(&self, source: &str, item: &Item) -> Option<u64> {
+        let items = &self.sources.get(source)?.items;
+        items
+            .iter()
+            .find(|seen| seen.is(item))
+            .map(|seen| seen.since)
+    }
+
+    /// When the item of this name was first seen, whatever its version.
+    #[cfg(test)]
+    pub fn named_since(&self, source: &str, name: &str) -> Option<u64> {
+        let items = &self.sources.get(source)?.items;
+        items
+            .iter()
+            .find(|seen| seen.name == name)
+            .map(|seen| seen.since)
     }
 
     /// When this source was first seen needing a reboot.
@@ -188,11 +230,11 @@ mod tests {
     fn first_sight_is_recorded_and_kept_while_pending() {
         let mut seen = Seen::default();
         seen.observe("brew", &report(&["git"], false), 100, None);
-        assert_eq!(seen.item_since("brew", "git"), Some(100));
+        assert_eq!(seen.named_since("brew", "git"), Some(100));
         seen.observe("brew", &report(&["git", "jq"], false), 200, None);
-        assert_eq!(seen.item_since("brew", "git"), Some(100));
-        assert_eq!(seen.item_since("brew", "jq"), Some(200));
-        assert_eq!(seen.item_since("apt", "git"), None);
+        assert_eq!(seen.named_since("brew", "git"), Some(100));
+        assert_eq!(seen.named_since("brew", "jq"), Some(200));
+        assert_eq!(seen.named_since("apt", "git"), None);
     }
 
     #[test]
@@ -200,10 +242,10 @@ mod tests {
         let mut seen = Seen::default();
         seen.observe("brew", &report(&["git", "jq"], false), 100, None);
         seen.observe("brew", &report(&["jq"], false), 200, None);
-        assert_eq!(seen.item_since("brew", "git"), None);
+        assert_eq!(seen.named_since("brew", "git"), None);
         seen.observe("brew", &report(&["git", "jq"], false), 300, None);
-        assert_eq!(seen.item_since("brew", "git"), Some(300));
-        assert_eq!(seen.item_since("brew", "jq"), Some(100));
+        assert_eq!(seen.named_since("brew", "git"), Some(300));
+        assert_eq!(seen.named_since("brew", "jq"), Some(100));
     }
 
     #[test]
@@ -213,15 +255,51 @@ mod tests {
         let mut newer = report(&["org.example.App"], false);
         newer.items[0].available = Some("2".into());
         seen.observe("flatpak", &newer, 200, None);
-        assert_eq!(seen.item_since("flatpak", "org.example.App"), Some(100));
+        assert_eq!(seen.named_since("flatpak", "org.example.App"), Some(100));
+    }
+
+    /// One item, installed at `current`.
+    fn at(name: &str, current: &str) -> Report {
+        let mut report = report(&[name], false);
+        report.items[0].current = Some(current.into());
+        report
     }
 
     #[test]
-    fn duplicate_names_share_the_older_time() {
+    fn a_new_installed_version_starts_again() {
+        // 1 installed, 2 on offer; then 2 installed (an update was applied)
+        // but 3 is out already.
         let mut seen = Seen::default();
-        seen.observe("flatpak", &report(&["a"], false), 100, None);
-        seen.observe("flatpak", &report(&["a", "a"], false), 200, None);
-        assert_eq!(seen.item_since("flatpak", "a"), Some(100));
+        seen.observe("dnf", &at("kernel", "1"), 100, None);
+        seen.observe("dnf", &at("kernel", "1"), 200, None);
+        assert_eq!(
+            seen.item_since("dnf", &at("kernel", "1").items[0]),
+            Some(100)
+        );
+        seen.observe("dnf", &at("kernel", "2"), 300, None);
+        assert_eq!(
+            seen.item_since("dnf", &at("kernel", "2").items[0]),
+            Some(300)
+        );
+        assert_eq!(seen.item_since("dnf", &at("kernel", "1").items[0]), None);
+    }
+
+    #[test]
+    fn items_of_one_name_have_a_clock_each_unless_alike() {
+        let mut both = at("org.example.App", "1");
+        both.items.extend(at("org.example.App", "2").items);
+        let mut seen = Seen::default();
+        seen.observe("flatpak", &at("org.example.App", "1"), 100, None);
+        seen.observe("flatpak", &both, 200, None);
+        assert_eq!(seen.item_since("flatpak", &both.items[0]), Some(100));
+        assert_eq!(seen.item_since("flatpak", &both.items[1]), Some(200));
+        // Alike in every way that is kept: one clock.
+        let mut twins = report(&["a", "a"], false);
+        seen.observe("brew", &report(&["a"], false), 100, None);
+        seen.observe("brew", &twins, 200, None);
+        twins.items.pop();
+        assert_eq!(seen.item_since("brew", &twins.items[0]), Some(100));
+        assert_eq!(seen.sources["brew"].items.len(), 1);
     }
 
     #[test]
@@ -257,8 +335,8 @@ mod tests {
         seen.observe("apt", &report(&["git"], false), 100, None);
         assert!(!seen.retain(|_| true));
         assert!(seen.retain(|id| id == "apt"));
-        assert_eq!(seen.item_since("brew", "git"), None);
-        assert_eq!(seen.item_since("apt", "git"), Some(100));
+        assert_eq!(seen.named_since("brew", "git"), None);
+        assert_eq!(seen.named_since("apt", "git"), Some(100));
     }
 
     fn temp_cache(name: &str) -> (Cache, PathBuf) {
