@@ -173,7 +173,11 @@ refresh only checks the sources that are due. The timer starts a refresh
 every hour. When a shell starts, the banner prints from the cache and, if any
 source is due, starts a refresh in the background without waiting for it (at
 most once every 5 minutes): this is the stale kick. Its results show in the
-next shell.
+next shell. When a systemd user manager is running, the kick starts the
+refresh as a user service (the installed one, or a transient one through
+`systemd-run`), so it is not killed at logout on systems with
+`KillUserProcesses=yes`; otherwise it runs in the login session, and `tazaa
+doctor` warns if logind would end it at logout.
 
 ## Configuration
 

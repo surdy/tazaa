@@ -77,6 +77,10 @@ pub struct Diagnosis {
     pub binary: Option<PathBuf>,
     pub on_path: bool,
     pub version: &'static str,
+    /// `KillUserProcesses=yes` in logind's config and the stale kick would
+    /// spawn the refresh in the login session (no user bus or no
+    /// `systemd-run`), so logging out ends it.
+    pub logind_kills_kick: bool,
 }
 
 pub struct SourceState {
@@ -282,6 +286,14 @@ impl Diagnosis {
             ),
             TimerState::Installed { .. } => {}
         }
+        if self.logind_kills_kick && matches!(self.timer, TimerState::NotInstalled(_)) {
+            add(
+                Level::Warning,
+                "logind has KillUserProcesses=yes: a refresh the banner starts ends at logout"
+                    .into(),
+                "tazaa install, so the timer refreshes outside the login session",
+            );
+        }
         if let TimerState::Installed { service: false, .. } = self.timer {
             add(
                 Level::Warning,
@@ -371,7 +383,70 @@ pub fn diagnose(cache: &Cache) -> Diagnosis {
         binary: std::env::current_exe().ok(),
         on_path: source::find_program("tazaa").is_some(),
         version: env!("CARGO_PKG_VERSION"),
+        logind_kills_kick: std::env::current_exe()
+            .is_ok_and(|exe| crate::background::launch(&exe) == crate::background::Launch::Direct)
+            && kill_user_processes(Path::new("/")) == Some(true),
     }
+}
+
+/// logind's `KillUserProcesses=`, from its config files under `root`, in
+/// systemd's order: the first main file found, then drop-ins by name (for
+/// a name in several directories, the first directory wins). `None` when
+/// none sets it: the compiled-in default varies by distribution.
+fn kill_user_processes(root: &Path) -> Option<bool> {
+    const DIRS: [&str; 4] = [
+        "etc/systemd",
+        "run/systemd",
+        "usr/local/lib/systemd",
+        "usr/lib/systemd",
+    ];
+    let mut texts: Vec<String> = DIRS
+        .iter()
+        .find_map(|dir| std::fs::read_to_string(root.join(dir).join("logind.conf")).ok())
+        .into_iter()
+        .collect();
+    let mut drop_ins: std::collections::BTreeMap<std::ffi::OsString, PathBuf> =
+        std::collections::BTreeMap::new();
+    for dir in DIRS.iter().rev() {
+        let Ok(entries) = std::fs::read_dir(root.join(dir).join("logind.conf.d")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if Path::new(&name).extension().is_some_and(|e| e == "conf") {
+                drop_ins.insert(name, entry.path());
+            }
+        }
+    }
+    texts.extend(
+        drop_ins
+            .values()
+            .filter_map(|path| std::fs::read_to_string(path).ok()),
+    );
+    logind_kill_user_processes(&texts)
+}
+
+/// The last `KillUserProcesses=` in a `[Login]` section of `texts`.
+fn logind_kill_user_processes(texts: &[String]) -> Option<bool> {
+    let mut value = None;
+    for text in texts {
+        let mut login = false;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                login = line == "[Login]";
+            } else if let Some((key, v)) = line.split_once('=')
+                && login
+                && key.trim() == "KillUserProcesses"
+            {
+                value = match v.trim().to_ascii_lowercase().as_str() {
+                    "1" | "yes" | "y" | "true" | "t" | "on" => Some(true),
+                    "0" | "no" | "n" | "false" | "f" | "off" => Some(false),
+                    _ => value,
+                };
+            }
+        }
+    }
+    value
 }
 
 /// The config and what to say about it. An invalid config is reported, not
@@ -769,6 +844,7 @@ mod tests {
             binary: Some("/bin/tazaa".into()),
             on_path: true,
             version: "0.1.0",
+            logind_kills_kick: false,
         }
     }
 
@@ -978,6 +1054,88 @@ mod tests {
             "{findings:?}"
         );
         assert!(d.healthy());
+    }
+
+    #[test]
+    fn logind_killing_the_kick_is_a_warning_only_without_a_timer() {
+        let mut d = diagnosis(Vec::new());
+        d.logind_kills_kick = true;
+        let warned = |d: &Diagnosis| {
+            d.findings(1)
+                .iter()
+                .any(|f| f.problem.contains("KillUserProcesses=yes"))
+        };
+        assert!(!warned(&d));
+        d.timer = TimerState::NotInstalled("/u/tazaa-refresh.timer".into());
+        assert!(warned(&d));
+        assert!(d.healthy());
+        d.logind_kills_kick = false;
+        assert!(!warned(&d));
+    }
+
+    #[test]
+    fn logind_setting_follows_sections_and_the_last_assignment() {
+        let texts = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(logind_kill_user_processes(&texts(&[])), None);
+        // The shipped file: commented out.
+        assert_eq!(
+            logind_kill_user_processes(&texts(&["[Login]\n#KillUserProcesses=no\n"])),
+            None
+        );
+        assert_eq!(
+            logind_kill_user_processes(&texts(&["[Login]\nKillUserProcesses = yes\n"])),
+            Some(true)
+        );
+        assert_eq!(
+            logind_kill_user_processes(&texts(&[
+                "[Login]\nKillUserProcesses=yes\n",
+                "[Login]\nKillUserProcesses=no\n"
+            ])),
+            Some(false)
+        );
+        assert_eq!(
+            logind_kill_user_processes(&texts(&["[Other]\nKillUserProcesses=yes\n"])),
+            None
+        );
+    }
+
+    #[test]
+    fn logind_config_files_are_read_in_systemd_order() {
+        let root = std::env::temp_dir().join(format!("tazaa-logind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        assert_eq!(kill_user_processes(&root), None);
+        write(
+            "usr/lib/systemd/logind.conf",
+            "[Login]\nKillUserProcesses=yes\n",
+        );
+        assert_eq!(kill_user_processes(&root), Some(true));
+        // /etc replaces the main file in /usr/lib.
+        write("etc/systemd/logind.conf", "[Login]\n");
+        assert_eq!(kill_user_processes(&root), None);
+        // Drop-ins apply after it, by name; /etc wins for the same name.
+        write(
+            "usr/lib/systemd/logind.conf.d/10-a.conf",
+            "[Login]\nKillUserProcesses=yes\n",
+        );
+        write(
+            "usr/lib/systemd/logind.conf.d/20-b.conf",
+            "[Login]\nKillUserProcesses=no\n",
+        );
+        write(
+            "etc/systemd/logind.conf.d/20-b.conf",
+            "[Login]\nKillUserProcesses=yes\n",
+        );
+        write(
+            "etc/systemd/logind.conf.d/30-c.txt",
+            "[Login]\nKillUserProcesses=no\n",
+        );
+        assert_eq!(kill_user_processes(&root), Some(true));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

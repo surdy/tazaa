@@ -31,14 +31,27 @@
 //!   `tazaa install` runs this very binary and a user bus is reachable, so the
 //!   refresh runs in the service's low-priority cgroup and is logged to the
 //!   journal (a oneshot service that is already running is not started twice);
+//! - otherwise, when a user bus is reachable and `systemd-run` is on PATH,
+//!   as a transient user service (`systemd-run --user --collect`), so the
+//!   refresh runs under the user manager rather than in the login session
+//!   and survives the session ending even with `KillUserProcesses=yes` in
+//!   `logind.conf` (the user manager itself still stops once the user's
+//!   last session is gone, unless lingering is enabled). The banner never
+//!   waits for `systemd-run`: a detached `/bin/sh` runs it and, if it fails
+//!   (an old systemd, a bus that does not answer), runs the refresh itself;
 //! - otherwise by spawning `tazaa refresh` itself in a session of its own,
 //!   with stdio on `/dev/null`, so closing the terminal (SIGHUP to its
-//!   session) does not stop it.
+//!   session) does not stop it. `tazaa doctor` says when logind would kill
+//!   it at logout.
+//!
+//! Choosing among these only looks at files and PATH ([`launch`]); nothing
+//! is run until the detached spawn.
 //!
 //! `TAZAA_NO_KICK` set to anything non-empty turns the kick off, for scripts
 //! and tests that run `tazaa banner` against a hand-made cache.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::IsTerminal;
 use std::os::unix::process::CommandExt;
@@ -177,8 +190,71 @@ pub fn kick_if_stale() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    if !kick_service(&exe) {
+    let started = match launch(&exe) {
+        Launch::Service(systemctl) => spawn_detached(
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(SERVICE_OR_REFRESH)
+                .args([
+                    "sh".as_ref(),
+                    systemctl.as_os_str(),
+                    crate::install::SERVICE.as_ref(),
+                    canonical(&exe).as_os_str(),
+                ]),
+        ),
+        Launch::Transient(systemd_run) => spawn_detached(
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(TRANSIENT_OR_REFRESH)
+                .arg("sh")
+                .args(transient_args(&systemd_run, &exe, &transient_env())),
+        ),
+        Launch::Direct => Err(std::io::ErrorKind::NotFound.into()),
+    };
+    if started.is_err() {
         let _ = spawn_detached(Command::new(&exe).arg("refresh"));
+    }
+}
+
+/// How the kick starts the refresh.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Launch {
+    /// `systemctl --user start` the installed service; the systemctl to run.
+    Service(PathBuf),
+    /// A transient user service through this `systemd-run`.
+    Transient(PathBuf),
+    /// Spawn `tazaa refresh` directly, in the login session.
+    Direct,
+}
+
+/// How a kick from this binary would start the refresh, from files and PATH
+/// alone: no subprocess, nothing that can block.
+pub fn launch(exe: &Path) -> Launch {
+    // No user bus (e.g. an ssh session without a user manager): systemctl
+    // and systemd-run would fail, unseen.
+    let bus = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|d| !d.is_empty())
+        .is_some_and(|d| PathBuf::from(d).join("bus").exists());
+    if !bus {
+        return Launch::Direct;
+    }
+    choose_launch(
+        service_matches(exe),
+        crate::source::find_program("systemctl"),
+        crate::source::find_program("systemd-run"),
+    )
+}
+
+/// [`launch`] once a user bus is known to be reachable.
+fn choose_launch(
+    service_matches: bool,
+    systemctl: Option<PathBuf>,
+    systemd_run: Option<PathBuf>,
+) -> Launch {
+    match (service_matches, systemctl, systemd_run) {
+        (true, Some(systemctl), _) => Launch::Service(systemctl),
+        (_, _, Some(systemd_run)) => Launch::Transient(systemd_run),
+        _ => Launch::Direct,
     }
 }
 
@@ -239,45 +315,79 @@ pub fn is_due(
     })
 }
 
-/// Start the installed service if it is ours and reachable. Returns false
-/// when the caller should spawn the refresh itself instead.
-fn kick_service(exe: &Path) -> bool {
+/// Whether `tazaa install` wrote a service that runs this very binary. A
+/// unit left behind by a binary in another place would run that one, or, if
+/// it is gone, skip the run (`ConditionFileIsExecutable`).
+fn service_matches(exe: &Path) -> bool {
     let Some(unit) = crate::install::installed_service() else {
         return false;
     };
-    // A unit left behind by a binary in another place would run that one,
-    // or, if it is gone, skip the run (`ConditionFileIsExecutable`).
     let Ok(text) = fs::read_to_string(&unit) else {
         return false;
     };
-    let exe = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
-    if !text.lines().any(|l| l == crate::install::exec_start(&exe)) {
-        return false;
-    }
-    // No user bus (e.g. an ssh session without a user manager): systemctl
-    // would fail, unseen.
-    let bus = std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("bus"));
-    if !bus.is_some_and(|b| b.exists()) {
-        return false;
-    }
-    let Some(systemctl) = crate::source::find_program("systemctl") else {
-        return false;
-    };
-    // Still detached and unwaited-for, but if systemctl fails (say the bus
-    // is there but not answering), fall back to running the refresh.
-    spawn_detached(
-        Command::new("/bin/sh")
-            .arg("-c")
-            .arg(SERVICE_OR_REFRESH)
-            .args([
-                "sh".as_ref(),
-                systemctl.as_os_str(),
-                crate::install::SERVICE.as_ref(),
-                exe.as_os_str(),
-            ]),
-    )
-    .is_ok()
+    text.lines()
+        .any(|l| l == crate::install::exec_start(&canonical(exe)))
 }
+
+fn canonical(exe: &Path) -> PathBuf {
+    fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf())
+}
+
+/// What the transient service gets from the banner's environment. The user
+/// manager has its own, which need not match the shell's: PATH to find the
+/// same tools (brew, ...), and HOME and the XDG dirs so the refresh writes
+/// the cache the banner reads, with the config the user edits.
+const TRANSIENT_ENV: [&str; 4] = ["HOME", "PATH", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"];
+
+/// The [`TRANSIENT_ENV`] variables that are set, from this process.
+fn transient_env() -> Vec<(&'static str, OsString)> {
+    TRANSIENT_ENV
+        .iter()
+        .filter_map(|&key| {
+            let value = std::env::var_os(key).filter(|v| !v.is_empty())?;
+            Some((key, value))
+        })
+        .collect()
+}
+
+/// The arguments for [`TRANSIENT_OR_REFRESH`]: this binary (the fallback),
+/// then the whole `systemd-run` command line. Priorities and the accepted
+/// exit status are those of the installed service.
+fn transient_args(systemd_run: &Path, exe: &Path, env: &[(&str, OsString)]) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![exe.into(), systemd_run.into()];
+    for arg in [
+        "--user",
+        "--collect",
+        "--quiet",
+        "--description=Check for pending updates (tazaa stale kick)",
+        "--property=Type=exec",
+    ] {
+        args.push(arg.into());
+    }
+    args.push(
+        format!(
+            "--property=SuccessExitStatus={}",
+            crate::install::SOURCE_FAILED
+        )
+        .into(),
+    );
+    args.push("--nice=19".into());
+    args.push("--property=IOSchedulingClass=idle".into());
+    for (key, value) in env {
+        let mut arg = OsString::from(format!("--setenv={key}="));
+        arg.push(value);
+        args.push(arg);
+    }
+    args.push("--".into());
+    args.push(exe.into());
+    args.push("refresh".into());
+    args
+}
+
+/// `$1` is this binary, the rest the `systemd-run` command line. With
+/// `Type=exec`, `systemd-run` returns once the refresh is running; if it
+/// cannot start it, the refresh runs here instead.
+const TRANSIENT_OR_REFRESH: &str = r#"exe=$1; shift; "$@" >/dev/null 2>&1 || exec "$exe" refresh"#;
 
 /// `$1` is systemctl, `$2` the service, `$3` this binary.
 const SERVICE_OR_REFRESH: &str =
@@ -413,6 +523,40 @@ mod tests {
     #[test]
     fn a_future_last_refresh_is_due() {
         assert!(is_due(&[], &intervals(), Some(NOW + 3600), None, NOW));
+    }
+
+    #[test]
+    fn launch_prefers_the_service_then_systemd_run_then_a_direct_spawn() {
+        let systemctl = || Some(PathBuf::from("/usr/bin/systemctl"));
+        let systemd_run = || Some(PathBuf::from("/usr/bin/systemd-run"));
+        assert_eq!(
+            choose_launch(true, systemctl(), systemd_run()),
+            Launch::Service("/usr/bin/systemctl".into())
+        );
+        // No service of ours (no timer, or one for another binary).
+        assert_eq!(
+            choose_launch(false, systemctl(), systemd_run()),
+            Launch::Transient("/usr/bin/systemd-run".into())
+        );
+        assert_eq!(
+            choose_launch(true, None, systemd_run()),
+            Launch::Transient("/usr/bin/systemd-run".into())
+        );
+        assert_eq!(choose_launch(false, systemctl(), None), Launch::Direct);
+        assert_eq!(choose_launch(true, None, None), Launch::Direct);
+    }
+
+    #[test]
+    fn transient_args_pass_the_environment_and_end_with_the_refresh() {
+        let env = [("PATH", OsString::from("/a b:/c")), ("HOME", "/h".into())];
+        let args = transient_args(Path::new("/s/systemd-run"), Path::new("/t/tazaa"), &env);
+        let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
+        // The fallback binary, then the command line.
+        assert_eq!(&args[..3], ["/t/tazaa", "/s/systemd-run", "--user"]);
+        assert!(args.contains(&"--collect"));
+        assert!(args.contains(&"--setenv=PATH=/a b:/c"));
+        assert!(args.contains(&"--setenv=HOME=/h"));
+        assert_eq!(&args[args.len() - 3..], ["--", "/t/tazaa", "refresh"]);
     }
 
     #[test]

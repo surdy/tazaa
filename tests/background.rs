@@ -540,3 +540,116 @@ fn banner_does_not_block_on_a_fifo_stamp() {
     // Let the refresh it started finish before the sandbox goes.
     thread::sleep(Duration::from_millis(500));
 }
+
+impl Home {
+    /// A `systemd-run` that logs its arguments, one per line, then exits
+    /// with `code`; on success it runs the command as the user manager
+    /// would: detached, with only the environment it was given.
+    fn fake_systemd_run(&self, code: u8) {
+        let log = self.path("systemd-run.log").display().to_string();
+        self.sandbox.fake(
+            "systemd-run",
+            &format!(
+                r#"printf '%s\n' "$@" >> "{log}"
+[ {code} -eq 0 ] || exit {code}
+exec /bin/bash -c '
+env=(); while [[ $1 != -- ]]; do [[ $1 == --setenv=* ]] && env+=("${{1#--setenv=}}"); shift; done; shift
+/usr/bin/env -i "${{env[@]}}" "$@" &' bash "$@""#
+            ),
+        );
+    }
+}
+
+#[test]
+fn kick_without_a_timer_runs_as_a_transient_user_service() {
+    let home = Home::new("kick-transient");
+    home.slow_flatpak(0);
+    home.fake_systemd_run(0);
+    fs::write(home.path("run/bus"), "").unwrap();
+
+    // Turned off: nothing started at all.
+    let out = home
+        .command(env!("CARGO_BIN_EXE_tazaa"), &["banner"])
+        .env("TAZAA_NO_KICK", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(home.read("systemd-run.log"), "");
+
+    let out = home.tazaa(&["banner"]);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    // The fake runs the refresh with nothing but the variables passed to
+    // it, so a fresh cache shows they were the right ones.
+    assert!(home.wait_for_refresh(Duration::from_secs(15)));
+    assert!(home.path("cache/tazaa/flatpak.json").exists());
+    assert_eq!(home.flatpak_runs(), 1);
+    let exe = fs::canonicalize(env!("CARGO_BIN_EXE_tazaa")).unwrap();
+    let expected = [
+        "--user".to_string(),
+        "--collect".into(),
+        "--quiet".into(),
+        "--description=Check for pending updates (tazaa stale kick)".into(),
+        "--property=Type=exec".into(),
+        "--property=SuccessExitStatus=3".into(),
+        "--nice=19".into(),
+        "--property=IOSchedulingClass=idle".into(),
+        format!("--setenv=HOME={}", home.path("home").display()),
+        format!("--setenv=PATH={}", home.path("bin").display()),
+        format!("--setenv=XDG_CACHE_HOME={}", home.path("cache").display()),
+        format!("--setenv=XDG_CONFIG_HOME={}", home.path("config").display()),
+        "--".into(),
+        exe.display().to_string(),
+        "refresh".into(),
+    ];
+    assert_eq!(home.read("systemd-run.log"), expected.join("\n") + "\n");
+    // Not through systemctl: there is no installed service.
+    assert_eq!(home.read("systemctl.log"), "");
+}
+
+#[test]
+fn failed_systemd_run_falls_back_to_a_direct_refresh() {
+    let home = Home::new("kick-transient-fails");
+    home.slow_flatpak(0);
+    home.fake_systemd_run(1);
+    fs::write(home.path("run/bus"), "").unwrap();
+
+    let out = home.tazaa(&["banner"]);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert!(home.wait_for_refresh(Duration::from_secs(15)));
+    assert_eq!(home.flatpak_runs(), 1);
+    assert!(home.read("systemd-run.log").contains("--collect"));
+}
+
+#[test]
+fn kick_without_a_user_bus_spawns_the_refresh_itself() {
+    // E.g. no systemd at all: systemd-run is not even tried.
+    let home = Home::new("kick-transient-nobus");
+    home.slow_flatpak(0);
+    home.fake_systemd_run(0);
+    assert!(home.tazaa(&["banner"]).status.success());
+    assert!(home.wait_for_refresh(Duration::from_secs(15)));
+    assert_eq!(home.flatpak_runs(), 1);
+    assert_eq!(home.read("systemd-run.log"), "");
+}
+
+#[test]
+fn installed_service_is_preferred_over_systemd_run() {
+    let home = Home::new("kick-service-over-transient");
+    home.slow_flatpak(0);
+    home.fake_systemd_run(0);
+    assert!(home.tazaa(&["install"]).status.success());
+    fs::write(home.path("systemctl.log"), "").unwrap();
+    fs::write(home.path("run/bus"), "").unwrap();
+
+    assert!(home.tazaa(&["banner"]).status.success());
+    assert!(wait_for(Duration::from_secs(5), || !home
+        .read("systemctl.log")
+        .is_empty()));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        home.read("systemctl.log"),
+        "--user start --no-block tazaa-refresh.service\n"
+    );
+    assert_eq!(home.read("systemd-run.log"), "");
+}
