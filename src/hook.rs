@@ -84,18 +84,33 @@ esac
 /// For `tazaa init fish | source`, or a file in `~/.config/fish/conf.d/`.
 ///
 /// fish reads `conf.d` for every shell, `fish -c` and scripts included, so
-/// `status is-interactive` comes first; the rest is the bash snippet's
-/// tests in fish syntax. fish has no `set -e`, so `or true` only keeps
-/// `$status` clean for whatever runs next.
+/// `status is-interactive` comes first. It reads `conf.d` before
+/// `config.fish`, too, so the banner waits for the first prompt: by then
+/// `config.fish` has set PATH or `XDG_CACHE_HOME` as the user wants them,
+/// which the banner (and the refresh its stale kick starts) should see, as
+/// they do in bash, where the hook is at the end of `~/.bashrc`. The
+/// handler removes itself, so it runs once per shell. The tests are the
+/// bash snippet's, in fish syntax; fish has no `set -e`, so `or true` only
+/// keeps `$status` clean.
 const FISH: &str = r#"# tazaa: show pending updates when an interactive shell starts.
-if status is-interactive; and test -t 0; and test -t 1; and test -x @EXE@
-    @EXE@ banner 2>/dev/null; or true
+if status is-interactive
+    function __tazaa_banner --on-event fish_prompt
+        functions --erase __tazaa_banner
+        if test -t 0; and test -t 1; and test -x @EXE@
+            @EXE@ banner 2>/dev/null; or true
+        end
+    end
 end
 "#;
 
 const FISH_BY_NAME: &str = r#"# tazaa: show pending updates when an interactive shell starts.
-if status is-interactive; and test -t 0; and test -t 1; and command -q tazaa
-    command tazaa banner 2>/dev/null; or true
+if status is-interactive
+    function __tazaa_banner --on-event fish_prompt
+        functions --erase __tazaa_banner
+        if test -t 0; and test -t 1; and command -q tazaa
+            command tazaa banner 2>/dev/null; or true
+        end
+    end
 end
 "#;
 

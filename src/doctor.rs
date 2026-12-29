@@ -710,17 +710,19 @@ fn has_hook_markers(path: &Path) -> bool {
 /// zsh's or fish's hook, from where `tazaa install` puts it (fish: also a
 /// line added by hand to `config.fish`), and where that is.
 fn other_hook_state(shell: Shell) -> (HookState, String) {
-    let Ok(path) = crate::install::hook_file(shell) else {
+    let Ok(mut looked_in) = crate::install::hook_files(shell) else {
         return (HookState::NotInstalled, "(no HOME)".into());
     };
-    let mut looked_in = vec![path.clone()];
-    let text = std::fs::read_to_string(&path).ok();
-    let ours = text.as_deref().and_then(|text| match shell {
-        Shell::Fish => crate::install::fish_runs(text),
-        _ => crate::install::hook_runs(text),
+    let ours = looked_in.iter().find_map(|path| {
+        let text = std::fs::read_to_string(path).ok()?;
+        let runs = match shell {
+            Shell::Fish => crate::install::fish_runs(&text),
+            _ => crate::install::hook_runs(&text),
+        }?;
+        Some(HookState::Block(path.clone(), runs))
     });
-    if let Some(runs) = ours {
-        return (HookState::Block(path, runs), String::new());
+    if let Some(block) = ours {
+        return (block, String::new());
     }
     if shell == Shell::Fish {
         looked_in.extend(crate::install::fish_config().ok());

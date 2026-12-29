@@ -64,6 +64,7 @@ mkdir -p "$h/.config/fish"
 cat > "$fishconf" <<EOF
 set -g fish_greeting
 function fish_prompt; echo -n "> "; end
+status is-interactive; and echo config-done
 EOF
 chown -R tester: "$zshrc" "$h/.config"
 cp "$zshrc" /tmp/zshrc.orig
@@ -126,6 +127,8 @@ for sh in zsh fish; do
   echo "$out" | grep -q "Updates pending (run .tazaa. for details):" || fail "$sh: no banner when an update is pending"
   echo "$out" | grep -q "demo.*1 update, .*1 critical: widget" || fail "$sh: the banner does not name the pending update"
 done
+# fish: after config.fish, which may set PATH or XDG_CACHE_HOME, as in bash.
+echo "$out" | sed -n "/config-done/,\$p" | grep -q "Updates pending" || fail "fish showed the banner before config.fish ran"
 
 # Not interactive: silent, on a terminal or not.
 [ "$(as_user "zsh -c \". $zshrc; echo done\"")" = done ] || fail "zsh -c printed the banner"

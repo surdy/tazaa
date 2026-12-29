@@ -154,11 +154,53 @@ pub fn hook_file(shell: Shell) -> Result<PathBuf> {
         Shell::Bash => home()?.join(".bashrc"),
         Shell::Zsh => match std::env::var_os("ZDOTDIR").filter(|v| !v.is_empty()) {
             Some(dir) => PathBuf::from(dir),
-            None => home()?,
+            None => match zdotdir_from_zsh() {
+                Some(dir) => dir.clone(),
+                None => home()?,
+            },
         }
         .join(".zshrc"),
         Shell::Fish => config_dir()?.join("fish/conf.d/tazaa.fish"),
     })
+}
+
+/// `ZDOTDIR` as zsh sets it for itself, when this process was started
+/// without it (from bash, say, while `~/.zshenv` sets it): zsh reads
+/// `.zshenv` for every shell, so `zsh -c` tells. Asked once, with a time
+/// limit; `None` without zsh on PATH or without a `ZDOTDIR`.
+fn zdotdir_from_zsh() -> Option<&'static PathBuf> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let zsh = crate::source::find_program("zsh")?;
+        let mut command = Command::new(zsh);
+        command
+            .args(["-c", r#"printf '\n%s' "${ZDOTDIR-}""#])
+            .env_remove("ZDOTDIR");
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let (out, _) = crate::source::process::with_deadline(limit, || {
+            crate::source::process::capture(command, "zsh -c")
+        });
+        let out = out.ok().filter(|out| out.status.success())?;
+        // After whatever `.zshenv` itself printed.
+        let text = String::from_utf8(out.stdout).ok()?;
+        let dir = PathBuf::from(text.rsplit('\n').next()?);
+        dir.is_absolute().then_some(dir)
+    })
+    .as_ref()
+}
+
+/// Every file a hook of `shell` from `install` may be in, the one
+/// [`hook_file`] names first. For zsh that is also `~/.zshrc` when
+/// `ZDOTDIR` points elsewhere now but did not when `install` ran.
+pub fn hook_files(shell: Shell) -> Result<Vec<PathBuf>> {
+    let mut files = vec![hook_file(shell)?];
+    if shell == Shell::Zsh {
+        let home = home()?.join(".zshrc");
+        if !files.contains(&home) {
+            files.push(home);
+        }
+    }
+    Ok(files)
 }
 
 /// `$XDG_CONFIG_HOME`, falling back to `~/.config`.
@@ -172,6 +214,14 @@ fn config_dir() -> Result<PathBuf> {
 /// fish's own startup file, where a hook added by hand would be.
 pub fn fish_config() -> Result<PathBuf> {
     Ok(config_dir()?.join("fish/config.fish"))
+}
+
+/// [`runs_tazaa`] for `config.fish`, ignoring trailing comments as well
+/// (`set -gx TAZAA_NO_KICK 1  # quieter tazaa banner`). `~/.bashrc` keeps
+/// the check it had before fish was supported.
+fn fish_runs_tazaa(text: &str) -> bool {
+    text.lines()
+        .any(|line| runs_tazaa(line.split('#').next().unwrap_or("")))
 }
 
 /// Whether `text` runs tazaa's hook outside a block of ours: not in a
@@ -198,13 +248,15 @@ fn read_optional(path: &Path) -> Result<Option<String>> {
 
 /// Whether `install` has put a hook in place for `shell` before.
 fn has_our_hook(shell: Shell) -> bool {
-    let Ok(Ok(Some(text))) = hook_file(shell).map(|path| read_optional(&path)) else {
-        return false;
-    };
-    match shell {
-        Shell::Fish => fish_runs(&text).is_some(),
-        Shell::Bash | Shell::Zsh => hook_runs(&text).is_some(),
-    }
+    hook_files(shell).unwrap_or_default().iter().any(|path| {
+        let Ok(Some(text)) = read_optional(path) else {
+            return false;
+        };
+        match shell {
+            Shell::Fish => fish_runs(&text).is_some(),
+            Shell::Bash | Shell::Zsh => hook_runs(&text).is_some(),
+        }
+    })
 }
 
 /// The shells `install` sets up when none are named: the login shell, and
@@ -619,7 +671,7 @@ fn add_shell_hook(shell: Shell, exe: &str) -> Result<(PathBuf, HookChange)> {
         Some(_) => return Ok((path, HookChange::NotOurs)),
         None => {
             let config = fish_config()?;
-            if read_optional(&config)?.is_some_and(|text| runs_tazaa(&text)) {
+            if read_optional(&config)?.is_some_and(|text| fish_runs_tazaa(&text)) {
                 return Ok((config, HookChange::Manual));
             }
             HookChange::Added
@@ -634,10 +686,9 @@ fn add_shell_hook(shell: Shell, exe: &str) -> Result<(PathBuf, HookChange)> {
 /// Remove the hook `install` added for `shell`; what to say about it, if
 /// anything (an rc file of a shell the user does not have is not worth a
 /// line, except `~/.bashrc`, as before zsh and fish were supported).
-fn remove_shell_hook(shell: Shell) -> Result<Option<String>> {
-    let path = hook_file(shell)?;
+fn remove_shell_hook(shell: Shell, path: &Path) -> Result<Option<String>> {
     let shown = path.display();
-    let Some(text) = read_optional(&path)? else {
+    let Some(text) = read_optional(path)? else {
         return Ok((shell == Shell::Bash).then(|| format!("No tazaa block in {shown}")));
     };
     if shell == Shell::Fish {
@@ -646,12 +697,12 @@ fn remove_shell_hook(shell: Shell) -> Result<Option<String>> {
                 "Left {shown} as it is: `tazaa install` did not write it"
             )));
         }
-        fs::remove_file(&path).with_context(|| format!("removing {shown}"))?;
+        fs::remove_file(path).with_context(|| format!("removing {shown}"))?;
         return Ok(Some(format!("Removed {shown}")));
     }
     match remove_hook(&text).with_context(|| format!("in {shown}"))? {
         Some(new) => {
-            write_atomic(&path, &new, 0o644)?;
+            write_atomic(path, &new, 0o644)?;
             Ok(Some(format!("Removed the shell hook from {shown}")))
         }
         None => Ok(Some(format!("No tazaa block in {shown}"))),
@@ -819,10 +870,20 @@ pub fn uninstall() -> Result<ExitCode> {
     }
 
     for shell in Shell::ALL {
-        match remove_shell_hook(shell) {
-            Ok(Some(what)) => println!("{what}"),
-            Ok(None) => {}
-            Err(err) => steps.run("", Err(err)),
+        let files = match hook_files(shell) {
+            Ok(files) => files,
+            Err(err) => {
+                steps.run("", Err(err));
+                continue;
+            }
+        };
+        for (i, path) in files.iter().enumerate() {
+            match remove_shell_hook(shell, path) {
+                // A second place only matters when a hook was there.
+                Ok(Some(what)) if i == 0 || what.starts_with("Removed") => println!("{what}"),
+                Ok(_) => {}
+                Err(err) => steps.run("", Err(err)),
+            }
         }
     }
     if let Ok(cache) = crate::cache::Cache::default_location() {
