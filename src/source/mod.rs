@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::report::Report;
 
+pub mod brew;
 pub mod flatpak;
 
 pub trait Source {
@@ -20,7 +21,7 @@ pub trait Source {
 }
 
 pub fn all() -> Vec<Box<dyn Source>> {
-    vec![Box::new(flatpak::Flatpak)]
+    vec![Box::new(flatpak::Flatpak), Box::new(brew::Brew::default())]
 }
 
 /// Locate an executable on `PATH`.
@@ -34,10 +35,16 @@ pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
 /// Run a command in the C locale and return its stdout, failing with the
 /// command's own stderr when it exits non-zero.
 pub(crate) fn run(program: &str, args: &[&str]) -> Result<String> {
+    run_with_env(program, args, &[])
+}
+
+/// [`run`], with extra environment variables set for the child.
+pub(crate) fn run_with_env(program: &str, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
     let shown = format!("{program} {}", args.join(" "));
     let output = Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
+        .envs(env.iter().copied())
         .output()
         .with_context(|| format!("running `{shown}`"))?;
     if !output.status.success() {
