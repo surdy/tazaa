@@ -223,13 +223,16 @@ takes effect at the next refresh.
 | `image` | the system boots from an ostree image (`/run/ostree-booted` exists) and `rpm-ostree` is on PATH | `rpm-ostree status --json` | the staged image carries an Important or Critical security advisory | `systemctl reboot` |
 | `fwupd` | `fwupdmgr` is on PATH | `fwupdmgr get-updates --json` and `fwupdmgr get-devices --json` | the release's urgency is high or critical | `fwupdmgr update` |
 | `apt` | `apt-get` is on PATH | `apt-get -s --with-new-pkgs upgrade`: a simulation against the lists already fetched | the new version comes from a `-security` suite | `sudo apt upgrade` |
-| `dnf` | `dnf5` or `dnf` is on PATH, and the system is not image-based (unless `force_on_image_based = true`) | `dnf check-upgrade`, the security advisories (`dnf5 advisory list` or `dnf updateinfo list`), and `rpm -q` for installed versions | the package is covered by an Important or Critical security advisory | `sudo dnf upgrade` |
+| `dnf` | `dnf5` or `dnf` is on PATH, and the system is not image-based (unless `force_on_image_based = true`) | `dnf check-upgrade`, the security advisories (`dnf5 advisory list` or `dnf updateinfo list`), `rpm -q` for installed versions, and `needs-restarting` for a pending reboot | the package is covered by an Important or Critical security advisory | `sudo dnf upgrade` |
 
 Notes:
 
 - `image` reports a new image once it has been downloaded and staged, by
   `rpm-ostree upgrade` or the system's automatic updates. It then says
   "reboot needed".
+- `dnf` takes "reboot needed" from dnf's own `needs-restarting` check. On
+  dnf4 that comes from `dnf-plugins-core`; without it, upgrades are still
+  reported but a pending reboot is not.
 - `apt` never runs `apt update`, which needs root. If the lists were never
   fetched or are older than `stale_after`, `tazaa status` says so. See
   [apt: refreshing the package lists](#apt-refreshing-the-package-lists).
