@@ -24,6 +24,18 @@
 //! Each public field is then an option with the same name in the file. A
 //! source without options does the same with an empty braced struct.
 //!
+//! # Rules for what is critical
+//!
+//! ```toml
+//! [rules]
+//! watchlist = ["openssl*", "kernel*", "brew:git", "flatpak:org.mozilla.firefox"]
+//! ```
+//!
+//! Names on the watchlist are critical whenever they have a pending update,
+//! in any source or, with a `<source>:` prefix, in that source only. Rules
+//! are applied when the cache is read, so a change needs no refresh. See
+//! [`crate::rules`] for how entries are matched.
+//!
 //! # Readers that must never fail
 //!
 //! Only `status` and `refresh` load the config, and they fail loudly when it
@@ -51,6 +63,9 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct Config {
     #[serde(default)]
     pub sources: BTreeMap<String, SourceConfig>,
+    /// The `[rules]` table; see [`crate::rules`].
+    #[serde(default)]
+    pub rules: crate::rules::Rules,
     /// Where this was read from, for error messages.
     #[serde(skip)]
     path: Option<PathBuf>,
@@ -175,6 +190,15 @@ impl Config {
             if !known.contains(&id.as_str()) {
                 return Err(anyhow!(
                     "[sources.{id}] is not a known source (known: {})",
+                    known.join(", ")
+                ))
+                .with_context(|| invalid(self.path.as_deref()));
+            }
+        }
+        for (id, entry) in self.rules.sources() {
+            if !known.contains(&id) {
+                return Err(anyhow!(
+                    "[rules] watchlist entry {entry:?}: {id:?} is not a known source (known: {})",
                     known.join(", ")
                 ))
                 .with_context(|| invalid(self.path.as_deref()));
@@ -381,6 +405,31 @@ mod tests {
         let err = format!("{:#}", config.check_known(&["flatpak"]).unwrap_err());
         assert!(err.contains("flatpack"), "{err}");
         assert!(config.check_known(&["flatpack"]).is_ok());
+    }
+
+    #[test]
+    fn reads_the_watchlist() {
+        let config = parse("[rules]\nwatchlist = [\"openssl*\", \"brew:git\"]\n").unwrap();
+        assert_eq!(config.rules.watchlist.len(), 2);
+        assert!(config.check_known(&["brew"]).is_ok());
+        let err = format!("{:#}", config.check_known(&["apt"]).unwrap_err());
+        assert!(err.contains(r#""brew:git""#), "{err}");
+        assert!(err.contains("not a known source (known: apt)"), "{err}");
+    }
+
+    #[test]
+    fn bad_rules_are_explained_with_their_line() {
+        for (text, expected) in [
+            ("[rules]\n\nwatchlist = [\"brew:\"]\n", "line 3"),
+            ("[rules]\nwatchlist = [\"brew:\"]\n", "no pattern after ':'"),
+            ("[rules]\nwatchlist = [\"\"]\n", "must not be empty"),
+            ("[rules]\nwatchlist = \"git\"\n", "sequence"),
+            ("[rules]\nwatchlist = [1]\n", "string"),
+            ("[rules]\nwatchlst = []\n", "watchlst"),
+        ] {
+            let err = format!("{:#}", parse(text).unwrap_err());
+            assert!(err.contains(expected), "{text:?} gave: {err}");
+        }
     }
 
     #[test]

@@ -31,6 +31,11 @@ pub fn print() {
     let config = crate::config::load_lenient();
     let mut entries = cache.read_all();
     entries.retain(|entry| config.shows(&entry.source));
+    // The user's rules decide what else is critical; see `crate::rules`.
+    let entries: Vec<CacheEntry> = crate::rules::evaluate(entries, &config.rules)
+        .into_iter()
+        .map(|e| e.entry)
+        .collect();
     let text = render(&entries, use_colour(stdout.is_terminal()));
     // A closed stdout (e.g. `tazaa banner | head -0`) must not panic.
     let _ = stdout.write_all(text.as_bytes());
@@ -39,7 +44,7 @@ pub fn print() {
 
 /// Colour only on a terminal, and never when NO_COLOR is set to anything
 /// (<https://no-color.org>: present and non-empty).
-fn use_colour(is_terminal: bool) -> bool {
+pub(crate) fn use_colour(is_terminal: bool) -> bool {
     is_terminal && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
 }
 

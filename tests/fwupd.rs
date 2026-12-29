@@ -43,7 +43,7 @@ fn firmware_updates_are_listed_per_device() {
 
     let text = stdout(&sandbox.tazaa(&["status"]));
     assert!(
-        text.contains("fwupd: 2 updates (checked just now)"),
+        text.contains("fwupd: 2 updates, 1 critical (checked just now)"),
         "{text}"
     );
     assert!(
@@ -51,7 +51,9 @@ fn firmware_updates_are_listed_per_device() {
         "{text}"
     );
     assert!(
-        text.contains("Thunderbolt Dock  58.00 -> 60.00  (critical urgency)"),
+        text.contains(
+            "! Thunderbolt Dock  58.00 -> 60.00  (critical urgency)  critical: marked by fwupd"
+        ),
         "{text}"
     );
     assert!(text.contains("apply: fwupdmgr update"), "{text}");

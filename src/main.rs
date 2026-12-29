@@ -4,9 +4,11 @@ mod config;
 mod hook;
 mod refresh;
 mod report;
+mod rules;
 mod source;
 mod status;
 
+use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -82,7 +84,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             let mut entries = cache.read_all();
             entries.retain(|e| config.shows(&e.source));
-            print!("{}", status::render(&entries, now()));
+            let entries = rules::evaluate(entries, &config.rules);
+            let colour = banner::use_colour(std::io::stdout().is_terminal());
+            print!("{}", status::render(&entries, now(), colour));
             Ok(ExitCode::SUCCESS)
         }
         Command::Banner | Command::Init { .. } => unreachable!("handled above"),
