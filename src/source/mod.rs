@@ -3,30 +3,53 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
+use serde::de::DeserializeOwned;
 
+use crate::config::{self, Config};
 use crate::report::Report;
 
 pub mod brew;
 pub mod flatpak;
 pub mod image;
+pub(crate) mod process;
 
-pub trait Source {
+/// `Send` because each check runs on a thread of its own.
+pub trait Source: Send {
     /// Stable identifier; also the cache file name.
     fn id(&self) -> &'static str;
     /// Whether this source applies to this machine at all.
     fn detect(&self) -> bool;
     /// Look for pending updates. May be slow and may touch the network.
     fn check(&self) -> Result<Report>;
+    /// How often to re-check when the config does not say.
+    fn default_interval(&self) -> Duration {
+        config::DEFAULT_INTERVAL
+    }
+    /// How long a check may take when the config does not say.
+    fn default_timeout(&self) -> Duration {
+        config::DEFAULT_TIMEOUT
+    }
 }
 
-pub fn all() -> Vec<Box<dyn Source>> {
-    vec![
-        Box::new(flatpak::Flatpak),
-        Box::new(brew::Brew::default()),
-        Box::new(image::Image::default()),
-    ]
+/// Every built-in source, each built with its options from the config (see
+/// [`crate::config`] for how a source declares them). One line per source.
+pub fn all(config: &Config) -> Result<Vec<Box<dyn Source>>> {
+    Ok(vec![
+        configured::<flatpak::Flatpak>(config)?,
+        configured::<brew::Brew>(config)?,
+        configured::<image::Image>(config)?,
+    ])
+}
+
+/// A source built from its `[sources.<id>]` table, or its defaults.
+fn configured<S: Source + Default + DeserializeOwned + 'static>(
+    config: &Config,
+) -> Result<Box<dyn Source>> {
+    let id = S::default().id();
+    Ok(Box::new(config.options::<S>(id)?))
 }
 
 /// Locate an executable on `PATH`.
@@ -45,7 +68,8 @@ pub(crate) fn is_image_based() -> bool {
 }
 
 /// Run a command in the C locale and return its stdout, failing with the
-/// command's own stderr when it exits non-zero.
+/// command's own stderr when it exits non-zero. During a refresh the command
+/// is killed when the source's timeout expires (see [`process`]).
 pub(crate) fn run(program: &str, args: &[&str]) -> Result<String> {
     run_with_env(program, args, &[])
 }
@@ -53,12 +77,12 @@ pub(crate) fn run(program: &str, args: &[&str]) -> Result<String> {
 /// [`run`], with extra environment variables set for the child.
 pub(crate) fn run_with_env(program: &str, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
     let shown = format!("{program} {}", args.join(" "));
-    let output = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .env("LC_ALL", "C")
-        .envs(env.iter().copied())
-        .output()
-        .with_context(|| format!("running `{shown}`"))?;
+        .envs(env.iter().copied());
+    let output = process::capture(command, &shown)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let reason = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");

@@ -63,6 +63,8 @@ impl Cache {
     /// Every readable entry, sorted by source. Unreadable or half-foreign
     /// files are skipped: the cache is disposable and must never fail a reader.
     /// Only regular files are opened, so a stray FIFO cannot hang the banner.
+    /// Needs no config, so cache-only readers (the banner) keep working when
+    /// the config file is broken; see [`crate::config::load_lenient`].
     pub fn read_all(&self) -> Vec<CacheEntry> {
         let Ok(dir) = fs::read_dir(&self.dir) else {
             return Vec::new();

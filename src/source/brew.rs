@@ -6,6 +6,9 @@ use serde::Deserialize;
 use super::{Source, find_program, run_with_env};
 use crate::report::{Item, Report, Severity};
 
+/// Options come from `[sources.brew]` in the config file.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Brew {
     /// Run `brew update` before `brew outdated`. Brew only learns about new
     /// versions when its own metadata is refreshed, so without this the

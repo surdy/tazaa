@@ -32,6 +32,13 @@ impl Sandbox {
         fs::remove_file(self.root.join("bin").join(program)).unwrap();
     }
 
+    /// Write the sandbox's `config.toml`.
+    pub fn config(&self, text: &str) {
+        let dir = self.root.join("config/tazaa");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), text).unwrap();
+    }
+
     pub fn cache_file(&self, source: &str) -> PathBuf {
         self.root.join(format!("cache/tazaa/{source}.json"))
     }
@@ -41,6 +48,7 @@ impl Sandbox {
             .args(args)
             .env("PATH", self.root.join("bin"))
             .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
             .output()
             .unwrap()
     }

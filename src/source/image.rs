@@ -15,9 +15,13 @@ use serde::Deserialize;
 use super::{Source, find_program, is_image_based, run};
 use crate::report::{Item, Report, Severity};
 
+/// No user options; the one field is a test seam and never read from config.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Image {
     /// Whether this machine boots from an image. Swappable so tests can
     /// pretend to be on a non-image system.
+    #[serde(skip)]
     pub image_based: fn() -> bool,
 }
 
@@ -299,7 +303,12 @@ mod tests {
 
     #[test]
     fn registered_as_a_source() {
-        assert!(super::super::all().iter().any(|s| s.id() == "image"));
+        assert!(
+            super::super::all(&crate::config::Config::default())
+                .unwrap()
+                .iter()
+                .any(|s| s.id() == "image")
+        );
     }
 
     #[test]

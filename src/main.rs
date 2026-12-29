@@ -1,18 +1,19 @@
 mod banner;
 mod cache;
+mod config;
 mod hook;
+mod refresh;
 mod report;
 mod source;
 mod status;
 
 use std::process::ExitCode;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use cache::Cache;
-use report::{CacheEntry, Outcome};
 
 /// Tells you which updates your machine is waiting on.
 #[derive(Parser)]
@@ -30,8 +31,12 @@ enum Command {
         #[arg(long)]
         refresh: bool,
     },
-    /// Check every source and update the cache
-    Refresh,
+    /// Check every source that is due and update the cache
+    Refresh {
+        /// Check every source, even those checked within their interval
+        #[arg(long)]
+        force: bool,
+    },
     /// Print the compact login banner from the cache; silent when clean
     Banner,
     /// Print the shell hook that shows the banner, e.g. `eval "$(tazaa init bash)"`
@@ -67,49 +72,42 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
     let cache = Cache::default_location()?;
     match command {
-        Command::Refresh => refresh(&cache),
+        Command::Refresh { force } => refresh(&cache, force),
         Command::Status { refresh: live } => {
+            let config = load_config()?;
             if live {
                 // A failed check is recorded in the cache and shown below, so
                 // the status view itself still succeeds.
-                let _ = refresh(&cache)?;
+                let _ = refresh::refresh(&cache, &config, true)?;
             }
-            print!("{}", status::render(&cache.read_all(), now()));
+            let mut entries = cache.read_all();
+            entries.retain(|e| config.shows(&e.source));
+            print!("{}", status::render(&entries, now()));
             Ok(ExitCode::SUCCESS)
         }
         Command::Banner | Command::Init { .. } => unreachable!("handled above"),
     }
 }
 
-/// Check each applicable source and record what it found, or why it failed.
-/// A failing source is recorded, reported on stderr and reflected in the exit
-/// status, but does not stop the others.
-fn refresh(cache: &Cache) -> Result<ExitCode> {
-    let mut code = ExitCode::SUCCESS;
-    for source in source::all() {
-        if !source.detect() {
-            cache.remove(source.id());
-            continue;
-        }
-        let started = Instant::now();
-        let outcome = match source.check() {
-            Ok(report) => Outcome::Ok { report },
-            Err(err) => {
-                eprintln!("tazaa: {}: {err:#}", source.id());
-                code = ExitCode::FAILURE;
-                Outcome::Error {
-                    message: format!("{err:#}"),
-                }
-            }
-        };
-        cache.write(&CacheEntry {
-            source: source.id().to_string(),
-            checked_at: now(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            outcome,
-        })?;
-    }
-    Ok(code)
+/// Check each applicable source that is due and record what it found, or
+/// why it failed. A failing source is recorded, reported on stderr and
+/// reflected in the exit status, but does not stop the others.
+fn refresh(cache: &Cache, force: bool) -> Result<ExitCode> {
+    let config = load_config()?;
+    Ok(if refresh::refresh(cache, &config, force)? {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// The config, checked in full (unknown sources, every source's options) so
+/// a mistake is reported up front by `status` and `refresh` alike.
+fn load_config() -> Result<config::Config> {
+    let config = config::load()?;
+    let sources = source::all(&config)?;
+    config.check_known(&sources.iter().map(|s| s.id()).collect::<Vec<_>>())?;
+    Ok(config)
 }
 
 fn now() -> u64 {

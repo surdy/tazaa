@@ -3,11 +3,15 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
+use serde::Deserialize;
 
 use super::{Source, find_program, run};
 use crate::report::{Item, Report, Severity};
 
-pub struct Flatpak;
+/// No options of its own; braced so it can be read from `[sources.flatpak]`.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Flatpak {}
 
 const INSTALLATIONS: [(&str, &str); 2] = [("--user", "user"), ("--system", "system")];
 
