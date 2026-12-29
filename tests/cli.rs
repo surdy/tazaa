@@ -1,60 +1,10 @@
 //! End-to-end runs of the binary against a fake `flatpak` on PATH.
 
+mod common;
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
-struct Sandbox {
-    root: PathBuf,
-}
-
-impl Sandbox {
-    fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("tazaa-cli-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("bin")).unwrap();
-        Self { root }
-    }
-
-    /// Install a fake `flatpak` whose body is the given shell script.
-    fn fake_flatpak(&self, script: &str) {
-        let path = self.root.join("bin/flatpak");
-        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    fn cache_file(&self) -> PathBuf {
-        self.root.join("cache/tazaa/flatpak.json")
-    }
-
-    fn tazaa(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_tazaa"))
-            .args(args)
-            .env("PATH", self.root.join("bin"))
-            .env("XDG_CACHE_HOME", self.root.join("cache"))
-            .output()
-            .unwrap()
-    }
-}
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn fixture(name: &str) -> String {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
-        .display()
-        .to_string()
-}
+use common::{Sandbox, fixture, stdout};
 
 /// Updates and installed apps exist only in the system installation.
 fn flatpak_with_updates() -> String {
@@ -71,14 +21,14 @@ esac"#,
 #[test]
 fn refresh_then_status_shows_pending_updates() {
     let sandbox = Sandbox::new("updates");
-    sandbox.fake_flatpak(&flatpak_with_updates());
+    sandbox.fake("flatpak", &flatpak_with_updates());
 
     let refresh = sandbox.tazaa(&["refresh"]);
     assert!(refresh.status.success(), "{refresh:?}");
     assert!(stdout(&refresh).is_empty());
 
     // Status must come from the cache alone: break flatpak before asking.
-    sandbox.fake_flatpak("exit 1");
+    sandbox.fake("flatpak", "exit 1");
     for args in [&["status"][..], &[]] {
         let status = sandbox.tazaa(args);
         assert!(status.status.success());
@@ -96,7 +46,7 @@ fn refresh_then_status_shows_pending_updates() {
 #[test]
 fn status_refresh_checks_live() {
     let sandbox = Sandbox::new("live");
-    sandbox.fake_flatpak(&flatpak_with_updates());
+    sandbox.fake("flatpak", &flatpak_with_updates());
 
     let status = sandbox.tazaa(&["status", "--refresh"]);
     assert!(status.status.success());
@@ -106,11 +56,14 @@ fn status_refresh_checks_live() {
 #[test]
 fn failed_check_is_recorded_and_shown() {
     let sandbox = Sandbox::new("failure");
-    sandbox.fake_flatpak("echo 'error: Unable to load summary' >&2; exit 1");
+    sandbox.fake(
+        "flatpak",
+        "echo 'error: Unable to load summary' >&2; exit 1",
+    );
 
     let refresh = sandbox.tazaa(&["refresh"]);
     assert!(!refresh.status.success());
-    let cached = fs::read_to_string(sandbox.cache_file()).unwrap();
+    let cached = fs::read_to_string(sandbox.cache_file("flatpak")).unwrap();
     assert!(cached.contains(r#""status": "error""#), "{cached}");
 
     let text = stdout(&sandbox.tazaa(&["status"]));
@@ -121,7 +74,7 @@ fn failed_check_is_recorded_and_shown() {
 #[test]
 fn up_to_date_is_reported_as_such() {
     let sandbox = Sandbox::new("clean");
-    sandbox.fake_flatpak("exit 0");
+    sandbox.fake("flatpak", "exit 0");
 
     assert!(sandbox.tazaa(&["refresh"]).status.success());
     assert_eq!(
@@ -136,7 +89,7 @@ fn machine_without_flatpak_is_not_an_error() {
 
     let refresh = sandbox.tazaa(&["refresh"]);
     assert!(refresh.status.success(), "{refresh:?}");
-    assert!(!sandbox.cache_file().exists());
+    assert!(!sandbox.cache_file("flatpak").exists());
 
     let status = sandbox.tazaa(&["status"]);
     assert!(status.status.success());
@@ -146,11 +99,11 @@ fn machine_without_flatpak_is_not_an_error() {
 #[test]
 fn source_that_stops_applying_is_forgotten() {
     let sandbox = Sandbox::new("removed");
-    sandbox.fake_flatpak(&flatpak_with_updates());
+    sandbox.fake("flatpak", &flatpak_with_updates());
     assert!(sandbox.tazaa(&["refresh"]).status.success());
-    assert!(sandbox.cache_file().exists());
+    assert!(sandbox.cache_file("flatpak").exists());
 
-    fs::remove_file(sandbox.root.join("bin/flatpak")).unwrap();
+    sandbox.remove("flatpak");
     assert!(sandbox.tazaa(&["refresh"]).status.success());
-    assert!(!sandbox.cache_file().exists());
+    assert!(!sandbox.cache_file("flatpak").exists());
 }
