@@ -206,6 +206,8 @@ stale_after = "7d"           # note when the package lists are older than this (
 
 [rules]
 watchlist = ["openssl*", "kernel*", "brew:git", "flatpak:org.mozilla.*"]
+pending_longer_than = "14d"        # off unless set
+reboot_pending_longer_than = "3d"  # off unless set
 ```
 
 Rules are applied when the cache is read, so a change to `[rules]` shows in
@@ -272,6 +274,26 @@ digits, `-`, `_`) is read as a source id. `libc6:i386` alone is rejected
 because `libc6` is not a source; write `apt:libc6:i386`, or just `libc6`.
 Likewise write an image tag as `image:aurora:stable`, or just `aurora`.
 
+### Age
+
+```toml
+[rules]
+pending_longer_than = "14d"
+reboot_pending_longer_than = "3d"
+```
+
+Both are off unless set.
+
+- `pending_longer_than`: an update that has been pending longer than this is
+  critical. `tazaa status` shows how long each update has been pending.
+- `reboot_pending_longer_than`: a "reboot needed" that has been waiting
+  longer than this is critical.
+
+Each refresh records when it first saw an update or a pending reboot. An
+update's clock keeps running while newer versions of it come out, and starts
+again once you install any update to that package. A reboot's clock starts
+again after you reboot. A failed check does not reset anything.
+
 ## Troubleshooting: `tazaa doctor`
 
 ```sh
@@ -331,7 +353,7 @@ rm ~/.local/bin/tazaa     # or: cargo uninstall tazaa
 - `image` reports what rpm-ostree has staged. It does not look for newer
   images that have not been downloaded yet.
 - Flatpak and Homebrew publish no security metadata, so their updates are
-  critical only when a watchlist entry matches them.
+  critical only when a watchlist entry or an age rule applies to them.
 - The background refresh needs a systemd user manager. Without one, refreshes
   happen only through the stale kick or when you run `tazaa refresh`.
 
