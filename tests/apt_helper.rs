@@ -1,7 +1,7 @@
 //! End-to-end runs of `tazaa apt enable-refresh` against fake `apt-config`,
 //! `sudo` and `systemctl` that record how they were called. The fake `sudo`
-//! never runs anything: it logs its arguments, keeps a copy of the file it
-//! was asked to install, and flips the fake apt configuration to "on".
+//! never runs anything: it logs its arguments, keeps a copy of what it was
+//! given on stdin to install, and flips the fake apt configuration to "on".
 
 mod common;
 
@@ -39,7 +39,7 @@ exit 0"#
             &format!(
                 r#"echo "sudo $*" >> {root}/calls
 echo "$*" >> {root}/sudo
-if [ "$1" = install ]; then /bin/cp "$8" {root}/installed; echo 1 > {root}/update; fi
+if [ "$1" = install ]; then /bin/cat > {root}/installed; echo 1 > {root}/update; fi
 if [ "$1" = systemctl ]; then echo enabled > {root}/timer; fi
 exit 0"#
             ),
@@ -116,7 +116,9 @@ fn dry_run_shows_the_change_and_runs_nothing() {
         "{text}"
     );
     assert!(
-        text.contains("sudo install -m 0644 -o root -g root "),
+        text.contains(&format!(
+            "    sudo install -m 0644 -o root -g root /dev/stdin {CONF}   (the file above on stdin)\n"
+        )),
         "{text}"
     );
     assert!(
@@ -154,9 +156,7 @@ fn yes_installs_the_fixed_file_and_enables_the_timer() {
         install[..7],
         ["install", "-m", "0644", "-o", "root", "-g", "root"]
     );
-    assert!(install[7].contains("tazaa-apt-periodic-"), "{calls:?}");
-    assert_eq!(install[8], CONF);
-    assert_eq!(install.len(), 9);
+    assert_eq!(install[7..], ["/dev/stdin", CONF]);
     assert_eq!(calls[1], "systemctl enable --now apt-daily.timer");
 
     let installed = apt.read("installed");
@@ -165,15 +165,14 @@ fn yes_installs_the_fixed_file_and_enables_the_timer() {
         "{installed}"
     );
     assert!(installed.ends_with("APT::Periodic::Update-Package-Lists \"1\";\n"));
-    // Each command is printed before it runs, and the staged copy is gone.
+    // Each command is printed before it runs.
     assert!(text.contains(&format!("+ sudo {}", calls[0])), "{text}");
     assert!(
         text.contains("+ sudo systemctl enable --now apt-daily.timer"),
         "{text}"
     );
-    assert!(!std::path::Path::new(install[7]).exists());
     assert!(
-        text.contains("Done: apt's daily package-list refresh is switched on."),
+        text.contains("Done: apt-daily.timer will refresh the package lists daily."),
         "{text}"
     );
 
@@ -259,4 +258,18 @@ fn a_later_override_is_reported() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("is still off"), "{out:?}");
     assert_eq!(apt.sudo_calls().len(), 1);
+}
+
+#[test]
+fn a_weekly_refresh_is_made_daily() {
+    let apt = Apt::new("apt-helper-weekly", "7", "").systemd("enabled");
+    let out = apt.sandbox.tazaa(&["apt", "enable-refresh", "--yes"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("is \"7\" (less often than daily)"),
+        "{out:?}"
+    );
+    let calls = apt.sudo_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].starts_with("install "), "{calls:?}");
 }

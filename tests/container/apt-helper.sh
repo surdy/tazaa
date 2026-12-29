@@ -49,7 +49,7 @@ echo "$out" | grep -q "Dry run: nothing changed." || fail "expected a dry run"
 
 out=$(as_user "tazaa apt enable-refresh --yes")
 echo "$out"
-echo "$out" | grep -q "^+ sudo install -m 0644 -o root -g root .* $conf$" || fail "expected the install command to be printed"
+echo "$out" | grep -q "^+ sudo install -m 0644 -o root -g root /dev/stdin $conf " || fail "expected the install command to be printed"
 echo "$out" | grep -q "could not be checked or enabled" || fail "expected the no-systemd note"
 [ "$(periodic APT::Periodic::Update-Package-Lists)" = "V='"'"'1'"'"'" ] || fail "effective value not 1"
 [ -z "$(periodic APT::Periodic::Unattended-Upgrade)" ] || fail "Unattended-Upgrade was touched"
@@ -62,7 +62,6 @@ cat > /tmp/expected <<EOF
 APT::Periodic::Update-Package-Lists "1";
 EOF
 cmp /tmp/expected "$conf" || fail "unexpected contents of $conf"
-ls /tmp/tazaa-apt-periodic-* 2>/dev/null && fail "staged copy left behind"
 
 out=$(as_user "tazaa apt enable-refresh --yes")
 echo "$out" | grep -q "already enabled" || fail "expected already-enabled on the second run"

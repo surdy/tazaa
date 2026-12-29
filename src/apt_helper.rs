@@ -12,15 +12,14 @@
 //! This command turns on only that one setting, in a file of its own whose
 //! path and contents are fixed here, and enables the timer if it is not.
 //! It shows what it will do, asks first, and runs the change through `sudo`
-//! with arguments passed directly (never through a shell). It never touches
+//! as fixed argument lists (never through a shell). The file's contents go
+//! to `sudo install` on stdin rather than through a staged temp file, so no
+//! other user can swap them while sudo waits for a password. It never touches
 //! `APT::Periodic::Unattended-Upgrade`, so nothing gets installed
 //! automatically.
 
-use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::{Context, Result, bail};
 
@@ -102,30 +101,32 @@ fn enable_refresh(yes: bool, dry_run: bool) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let staged = staging_path();
-    let mut steps: Vec<Vec<String>> = Vec::new();
+    let mut steps: Vec<Step> = Vec::new();
     println!("This turns on apt's own daily package-list refresh ({TIMER}).");
     println!("It does not install upgrades: APT::Periodic::Unattended-Upgrade is left as it is.");
     println!();
     if write_conf {
         match &periodic.update {
             None => println!("{UPDATE_KEY} is not set (off)."),
+            Some(value) if interval_secs(value).is_some_and(|s| s > 0) => {
+                println!("{UPDATE_KEY} is \"{value}\" (less often than daily).")
+            }
             Some(value) => println!("{UPDATE_KEY} is \"{value}\" (off)."),
         }
         println!("Write {CONF_FILE} (owner root:root, mode 0644):");
         for line in CONF_CONTENTS.lines() {
             println!("    {line}");
         }
-        steps.push(install_args(&staged));
+        steps.push(INSTALL);
     }
     if enable_timer {
         println!("{TIMER} is not enabled and running.");
-        steps.push(enable_timer_args());
+        steps.push(ENABLE_TIMER);
     }
     println!();
     println!("Commands to run:");
     for step in &steps {
-        println!("    {}", shown(step));
+        println!("    {}", step.shown());
     }
     if timer == Timer::Unknown {
         println!();
@@ -157,25 +158,22 @@ fn enable_refresh(yes: bool, dry_run: bool) -> Result<ExitCode> {
     }
 
     println!();
-    if write_conf {
-        stage(&staged)?;
+    for step in &steps {
+        step.run()?;
     }
-    let result = steps.iter().try_for_each(|step| sudo(step));
-    if write_conf {
-        let _ = fs::remove_file(&staged);
-    }
-    result?;
 
     if !Periodic::read()?.refreshes() {
         bail!(
             "wrote {CONF_FILE}, but {UPDATE_KEY} is still off: a file under \
-             /etc/apt/apt.conf.d/ sorting after it must override it \
+             /etc/apt/apt.conf.d/ sorting after it must set it \
              (`apt-config dump APT::Periodic` shows the effective value)"
         );
     }
-    println!("Done: apt's daily package-list refresh is switched on.");
     if timer == Timer::Unknown {
+        println!("Done: the daily package-list refresh is switched on in apt's configuration.");
         println!("{}", no_systemd_note());
+    } else {
+        println!("Done: {TIMER} will refresh the package lists daily.");
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -196,18 +194,28 @@ impl Periodic {
         Ok(parse_shell(&out))
     }
 
-    /// Mirrors `check_stamp` in `apt.systemd.daily`: "always", or an
-    /// interval with an optional s/m/h/d suffix, where 0 means never.
+    /// Whether the lists are refreshed at least daily: "always", or a
+    /// non-zero interval of at most a day.
     fn refreshes(&self) -> bool {
-        let Some(value) = self.update.as_deref() else {
-            return false;
-        };
-        if value == "always" {
-            return true;
+        match self.update.as_deref() {
+            Some("always") => true,
+            Some(value) => interval_secs(value).is_some_and(|s| s > 0 && s <= 86_400),
+            None => false,
         }
-        let number = value.trim_end_matches(['s', 'm', 'h', 'd']);
-        number.parse::<u64>().is_ok_and(|n| n > 0)
     }
+}
+
+/// Mirrors `check_stamp` in `apt.systemd.daily`: a number with an optional
+/// s/m/h/d suffix, days when there is none; 0 means never.
+fn interval_secs(value: &str) -> Option<u64> {
+    let (number, unit) = match value.char_indices().last()? {
+        (i, 's') => (&value[..i], 1),
+        (i, 'm') => (&value[..i], 60),
+        (i, 'h') => (&value[..i], 3600),
+        (i, 'd') => (&value[..i], 86_400),
+        _ => (value, 86_400),
+    };
+    number.parse::<u64>().ok()?.checked_mul(unit)
 }
 
 /// `U='1'` lines; a key that is unset prints no line at all.
@@ -293,35 +301,23 @@ fn timer_state() -> Timer {
 
 fn no_systemd_note() -> String {
     format!(
-        "systemd is not running here, so {TIMER} could not be checked or enabled; \
-         without systemd, apt's /etc/cron.daily/apt-compat runs the same daily job \
-         when cron is running."
+        "systemd is not running here, so {TIMER} could not be checked or enabled, and \
+         the setting only takes effect where something runs apt's daily job: without \
+         systemd that is /etc/cron.daily/apt-compat, if cron is installed and running."
     )
 }
 
-/// Where the file is written as the user before `sudo install` copies it
-/// into place with a fixed owner and mode.
-fn staging_path() -> PathBuf {
-    std::env::temp_dir().join(format!("tazaa-apt-periodic-{}", std::process::id()))
+/// One privileged command: fixed arguments for `sudo`, and optionally fixed
+/// bytes for its stdin.
+struct Step {
+    args: &'static [&'static str],
+    stdin: Option<&'static str>,
 }
 
-fn stage(path: &Path) -> Result<()> {
-    // A stale file from an earlier run with the same pid; never follow or
-    // reuse it.
-    let _ = fs::remove_file(path);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    file.write_all(CONF_CONTENTS.as_bytes())?;
-    file.set_permissions(fs::Permissions::from_mode(0o644))?;
-    Ok(())
-}
-
-fn install_args(staged: &Path) -> Vec<String> {
-    [
+/// GNU `install` reads `/dev/stdin` like any file and sets owner and mode
+/// whether or not the target exists.
+const INSTALL: Step = Step {
+    args: &[
         "install",
         "-m",
         "0644",
@@ -329,35 +325,52 @@ fn install_args(staged: &Path) -> Vec<String> {
         "root",
         "-g",
         "root",
-        &staged.display().to_string(),
+        "/dev/stdin",
         CONF_FILE,
-    ]
-    .map(String::from)
-    .to_vec()
-}
+    ],
+    stdin: Some(CONF_CONTENTS),
+};
 
-fn enable_timer_args() -> Vec<String> {
-    ["systemctl", "enable", "--now", TIMER]
-        .map(String::from)
-        .to_vec()
-}
+const ENABLE_TIMER: Step = Step {
+    args: &["systemctl", "enable", "--now", TIMER],
+    stdin: None,
+};
 
-fn shown(args: &[String]) -> String {
-    format!("sudo {}", args.join(" "))
-}
-
-/// Run one step through sudo on the user's terminal, so sudo can ask for a
-/// password.
-fn sudo(args: &[String]) -> Result<()> {
-    println!("+ {}", shown(args));
-    let status = Command::new("sudo")
-        .args(args)
-        .status()
-        .with_context(|| format!("running `{}`", shown(args)))?;
-    if !status.success() {
-        bail!("`{}` failed ({status})", shown(args));
+impl Step {
+    fn shown(&self) -> String {
+        let command = format!("sudo {}", self.args.join(" "));
+        match self.stdin {
+            Some(_) => format!("{command}   (the file above on stdin)"),
+            None => command,
+        }
     }
-    Ok(())
+
+    /// Run on the user's terminal, so sudo can ask for a password (it reads
+    /// that from the terminal, not from stdin).
+    fn run(&self) -> Result<()> {
+        let shown = self.shown();
+        println!("+ {shown}");
+        let mut command = Command::new("sudo");
+        command.args(self.args);
+        if self.stdin.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("running `{shown}`"))?;
+        if let Some(bytes) = self.stdin {
+            // Dropped at the end of this block, closing the pipe so install
+            // sees the end of the file. A failed write shows up as the
+            // command failing below.
+            let mut pipe = child.stdin.take().expect("stdin is piped");
+            let _ = pipe.write_all(bytes.as_bytes());
+        }
+        let status = child.wait().with_context(|| format!("running `{shown}`"))?;
+        if !status.success() {
+            bail!("`{shown}` failed ({status})");
+        }
+        Ok(())
+    }
 }
 
 /// Only an explicit yes counts; anything else, end of input included, is no.
@@ -390,10 +403,11 @@ mod tests {
             update: Some(v.into()),
             enable: None,
         };
-        for on in ["1", "7", "always", "12h", "1d", "30m"] {
+        for on in ["1", "always", "12h", "1d", "30m", "86400s"] {
             assert!(with(on).refreshes(), "{on}");
         }
-        for off in ["0", "0d", "", "no"] {
+        // Weekly is not daily; 0 is never.
+        for off in ["0", "0d", "7", "2d", "25h", "", "no", "d"] {
             assert!(!with(off).refreshes(), "{off}");
         }
         assert!(!Periodic::default().refreshes());
