@@ -47,6 +47,7 @@ enum Command {
     /// Print the compact login banner from the cache; silent when clean
     Banner,
     /// Print the shell hook that shows the banner, e.g. `eval "$(tazaa init bash)"`
+    /// or `tazaa init fish | source`
     Init {
         #[arg(value_enum)]
         shell: hook::Shell,
@@ -59,14 +60,19 @@ enum Command {
         command: apt_helper::AptCommand,
     },
     /// Refresh in the background with a systemd user timer, and add the
-    /// shell hook to ~/.bashrc
+    /// shell hook for your shell (~/.bashrc, ~/.zshrc or fish's conf.d)
     Install {
         /// Only add the shell hook; shells then refresh a stale cache
         /// themselves. Implied when there is no systemd user instance.
         #[arg(long)]
         no_timer: bool,
+        /// Add the hook for this shell; repeat for more than one. Default:
+        /// the shell in $SHELL (bash if it is none of these), and any shell
+        /// whose hook an earlier `install` added.
+        #[arg(long = "shell", value_enum, value_name = "SHELL")]
+        shells: Vec<hook::Shell>,
     },
-    /// Remove the timer, its service and the shell hook added by `install`
+    /// Remove the timer, its service and the shell hooks added by `install`
     Uninstall,
 }
 
@@ -97,7 +103,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             print!("{}", hook::snippet(shell, hook::self_path().as_deref()));
             return Ok(ExitCode::SUCCESS);
         }
-        Command::Install { no_timer } => return install::install(no_timer),
+        Command::Install { no_timer, shells } => return install::install(no_timer, &shells),
         Command::Uninstall => return install::uninstall(),
         _ => {}
     }

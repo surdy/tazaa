@@ -138,13 +138,20 @@ This does two things, both for your user only:
    `tazaa-refresh.timer`, which starts it a few minutes after your user
    session starts and then hourly. It enables the timer and starts a first
    refresh.
-2. It adds this block to the end of `~/.bashrc`:
+2. It adds the shell hook for your login shell (`$SHELL`): bash, zsh or
+   fish (bash if it is something else). For bash, this block goes at the
+   end of `~/.bashrc`:
 
    ```sh
    # >>> tazaa: show pending updates at shell start (added by `tazaa install`) >>>
    if [ -x '/home/you/.local/bin/tazaa' ]; then eval "$('/home/you/.local/bin/tazaa' init bash 2>/dev/null)"; fi
    # <<< tazaa <<<
    ```
+
+   For zsh, the same block, with `init zsh`, goes at the end of
+   `~/.zshrc` (`$ZDOTDIR/.zshrc` if you set `ZDOTDIR`). For fish, tazaa
+   writes a file of its own, `~/.config/fish/conf.d/tazaa.fish`, which fish
+   reads at every start; `config.fish` is not touched.
 
 Both run the binary by its full path, so the banner shows even where
 `~/.bashrc` runs before PATH is complete (an ssh login on Debian or Ubuntu).
@@ -155,12 +162,24 @@ binary, shells start silently and the timer skips its runs; run
 whose binary is gone.
 
 Running it again updates both in place, including a block written by an
-older version that ran `tazaa` by name. If `~/.bashrc` already runs
-`tazaa init` or `tazaa banner` outside the block, it is left alone.
+older version that ran `tazaa` by name, and also brings the hooks it added
+earlier for other shells up to date. If your rc file already runs
+`tazaa init` or `tazaa banner` outside the block (for fish: in
+`config.fish`, or a `conf.d/tazaa.fish` you wrote yourself), it is left
+alone.
+
+To choose the shells yourself, name them; `--shell` can be repeated:
+
+```sh
+tazaa install --shell zsh --shell fish
+```
 
 The hook prints the banner only in an interactive shell whose input and
 output are a terminal, so scripts, `scp` and `ssh host command` are not
-affected. To see exactly what it runs, use `tazaa init bash`.
+affected. To see exactly what it runs, use `tazaa init bash`, `tazaa init
+zsh` or `tazaa init fish`. To add it by hand instead, put
+`eval "$(tazaa init bash)"` in `~/.bashrc` (`init zsh` in `~/.zshrc`), or
+`tazaa init fish | source` in `config.fish`.
 
 `tazaa install --no-timer` adds only the hook. On a machine without a systemd
 user instance (a container, WSL without systemd, some minimal distros)
@@ -324,8 +343,8 @@ tazaa doctor
 
 It explains what tazaa sees, without running any check or writing anything:
 each source's state (active, not applicable, disabled) and its last check, the
-config and cache locations, whether the timer and the shell hook are
-installed, whether `tazaa` is on PATH, and each problem with the command that
+config and cache locations, whether the timer and the shell hook (for your
+login shell, and for any other shell that has one) are installed, whether `tazaa` is on PATH, and each problem with the command that
 fixes it. It exits non-zero when a source's last check failed or the config
 is invalid.
 
@@ -359,8 +378,10 @@ example.
 tazaa uninstall
 ```
 
-This disables and stops the timer, removes both unit files and removes the
-marked block from `~/.bashrc`. It leaves the cache (`~/.cache/tazaa`), the
+This disables and stops the timer, removes both unit files, removes the
+marked block from `~/.bashrc` and `~/.zshrc`, and deletes
+`~/.config/fish/conf.d/tazaa.fish` if `tazaa install` wrote it, whichever
+shell you are in. It leaves the cache (`~/.cache/tazaa`), the
 config and the binary; delete those yourself if you want them gone:
 
 ```sh
@@ -371,7 +392,7 @@ rm ~/.local/bin/tazaa     # or: cargo uninstall tazaa
 ## Limitations
 
 - Linux only. macOS is planned but not started.
-- The shell hook is for bash only (`tazaa init bash`).
+- The shell hook is for bash, zsh and fish only.
 - `image` reports what rpm-ostree has staged. It does not look for newer
   images that have not been downloaded yet.
 - Flatpak publishes no security metadata, and Homebrew only for formulae

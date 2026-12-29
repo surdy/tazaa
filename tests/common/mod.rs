@@ -50,6 +50,9 @@ impl Sandbox {
             .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("HOME", self.root.join("home"))
+            // The login shell decides which hooks doctor and install look at.
+            .env_remove("SHELL")
+            .env_remove("ZDOTDIR")
             // The banner's stale kick would refresh behind the test's back.
             .env("TAZAA_NO_KICK", "1")
             .output()

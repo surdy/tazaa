@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use crate::cache::Cache;
 use crate::config::{self, Config, Enabled, Settings};
+use crate::hook::Shell;
 use crate::install::HookRuns;
 use crate::refresh::ERROR_RETRY;
 use crate::report::{CacheEntry, Outcome};
@@ -79,7 +80,9 @@ pub struct Diagnosis {
     pub config: ConfigState,
     pub cache_dir: PathBuf,
     pub timer: TimerState,
-    pub hook: HookState,
+    /// One per shell worth showing: the login shell's, and any other that
+    /// has a hook.
+    pub hooks: Vec<ShellHook>,
     /// The running binary, and whether `tazaa` is on PATH (the hook needs it).
     pub binary: Option<PathBuf>,
     pub on_path: bool,
@@ -120,6 +123,26 @@ pub enum TimerState {
 pub struct UnitStatus {
     pub enabled: String,
     pub active: String,
+}
+
+pub struct ShellHook {
+    pub shell: Shell,
+    pub state: HookState,
+    /// Whether this is the user's login shell (`$SHELL`), the one a missing
+    /// hook is worth a warning for.
+    pub login: bool,
+    /// Where doctor looked, for "not installed".
+    pub looked_in: String,
+}
+
+impl ShellHook {
+    /// How findings name this hook: bash's as before zsh and fish had one.
+    fn name(&self) -> String {
+        match self.shell {
+            Shell::Bash => "shell hook".into(),
+            shell => format!("{} hook", shell.name()),
+        }
+    }
 }
 
 pub enum HookState {
@@ -321,35 +344,50 @@ impl Diagnosis {
                 &format!("rm {}", clean(&file.display().to_string())),
             );
         }
-        if let HookState::NotInstalled = self.hook {
-            add(
-                Level::Warning,
-                "shell hook not installed: no banner when a shell starts".into(),
-                "tazaa install (or add `eval \"$(tazaa init bash)\"` to ~/.bashrc)",
-            );
-        }
-        match &self.hook {
-            HookState::Block(_, HookRuns::Binary(exe)) if !crate::install::is_executable(exe) => {
-                add(
+        for hook in &self.hooks {
+            match (&hook.state, hook.shell) {
+                (HookState::NotInstalled, Shell::Bash) if hook.login => add(
+                    Level::Warning,
+                    "shell hook not installed: no banner when a shell starts".into(),
+                    "tazaa install (or add `eval \"$(tazaa init bash)\"` to ~/.bashrc)",
+                ),
+                (HookState::NotInstalled, shell) if hook.login => add(
                     Level::Warning,
                     format!(
-                        "the shell hook runs {}, which is not there any more: no banner when a shell starts",
-                        clean(&exe.display().to_string())
+                        "{} not installed: no banner when {} starts",
+                        hook.name(),
+                        shell.name()
                     ),
-                    "tazaa install (run from where the binary is now)",
-                )
+                    "tazaa install",
+                ),
+                (HookState::Block(_, HookRuns::Binary(exe)), _)
+                    if !crate::install::is_executable(exe) =>
+                {
+                    add(
+                        Level::Warning,
+                        format!(
+                            "the {} runs {}, which is not there any more: no banner when a shell starts",
+                            hook.name(),
+                            clean(&exe.display().to_string())
+                        ),
+                        "tazaa install (run from where the binary is now)",
+                    )
+                }
+                (HookState::Block(_, HookRuns::ByName), _) => add(
+                    Level::Info,
+                    "the shell hook runs `tazaa` by name, which a login shell (ssh) on Debian or Ubuntu \
+                     does not find yet; reinstall it to run the binary by its full path"
+                        .into(),
+                    "tazaa install",
+                ),
+                _ => {}
             }
-            HookState::Block(_, HookRuns::ByName) => add(
-                Level::Info,
-                "the shell hook runs `tazaa` by name, which a login shell (ssh) on Debian or Ubuntu \
-                 does not find yet; reinstall it to run the binary by its full path"
-                    .into(),
-                "tazaa install",
-            ),
-            _ => {}
         }
-        // The hook `tazaa install` writes runs the binary by its path.
-        let by_path = matches!(self.hook, HookState::Block(_, HookRuns::Binary(_)));
+        // The hooks `tazaa install` writes run the binary by its path.
+        let by_path = self
+            .hooks
+            .iter()
+            .all(|h| matches!(h.state, HookState::Block(_, HookRuns::Binary(_))));
         if !self.on_path && !by_path {
             add(
                 Level::Warning,
@@ -413,7 +451,7 @@ pub fn diagnose(cache: &Cache) -> Diagnosis {
         config: config_state,
         cache_dir: cache.dir().to_path_buf(),
         timer: timer_state(&unit_dir(home.as_deref())),
-        hook: hook_state(home.as_deref()),
+        hooks: shell_hooks(home.as_deref()),
         binary: std::env::current_exe().ok(),
         on_path: source::find_program("tazaa").is_some(),
         version: env!("CARGO_PKG_VERSION"),
@@ -616,6 +654,28 @@ fn systemctl_query(systemctl: &Path, verb: &str) -> Option<String> {
     is_state.then(|| word.to_string())
 }
 
+/// The hook of each shell worth showing: the login shell's, and any other
+/// that has one.
+fn shell_hooks(home: Option<&Path>) -> Vec<ShellHook> {
+    let login = Shell::login();
+    Shell::ALL
+        .into_iter()
+        .filter_map(|shell| {
+            let (state, looked_in) = match shell {
+                Shell::Bash => (hook_state(home), format!("~/{}", RC_FILES.join(", ~/"))),
+                shell => other_hook_state(shell),
+            };
+            let login = shell == login;
+            (login || !matches!(state, HookState::NotInstalled)).then_some(ShellHook {
+                shell,
+                state,
+                login,
+                looked_in,
+            })
+        })
+        .collect()
+}
+
 fn hook_state(home: Option<&Path>) -> HookState {
     let Some(home) = home else {
         return HookState::NotInstalled;
@@ -631,17 +691,50 @@ fn hook_state(home: Option<&Path>) -> HookState {
     RC_FILES
         .iter()
         .map(|name| home.join(name))
-        .find(|path| {
-            path.is_file()
-                && std::fs::read(path).is_ok_and(|bytes| {
-                    let text = String::from_utf8_lossy(&bytes);
-                    text.lines()
-                        // Ignore comments, whole-line or trailing.
-                        .map(|line| line.split('#').next().unwrap_or(""))
-                        .any(|line| HOOK_MARKERS.iter().any(|m| line.contains(m)))
-                })
-        })
+        .find(|path| has_hook_markers(path))
         .map_or(HookState::NotInstalled, HookState::Installed)
+}
+
+/// Whether the file at `path` runs a hook added by hand.
+fn has_hook_markers(path: &Path) -> bool {
+    path.is_file()
+        && std::fs::read(path).is_ok_and(|bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            text.lines()
+                // Ignore comments, whole-line or trailing.
+                .map(|line| line.split('#').next().unwrap_or(""))
+                .any(|line| HOOK_MARKERS.iter().any(|m| line.contains(m)))
+        })
+}
+
+/// zsh's or fish's hook, from where `tazaa install` puts it (fish: also a
+/// line added by hand to `config.fish`), and where that is.
+fn other_hook_state(shell: Shell) -> (HookState, String) {
+    let Ok(path) = crate::install::hook_file(shell) else {
+        return (HookState::NotInstalled, "(no HOME)".into());
+    };
+    let mut looked_in = vec![path.clone()];
+    let text = std::fs::read_to_string(&path).ok();
+    let ours = text.as_deref().and_then(|text| match shell {
+        Shell::Fish => crate::install::fish_runs(text),
+        _ => crate::install::hook_runs(text),
+    });
+    if let Some(runs) = ours {
+        return (HookState::Block(path, runs), String::new());
+    }
+    if shell == Shell::Fish {
+        looked_in.extend(crate::install::fish_config().ok());
+    }
+    let shown = looked_in
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let state = looked_in
+        .into_iter()
+        .find(|p| has_hook_markers(p))
+        .map_or(HookState::NotInstalled, HookState::Installed);
+    (state, shown)
 }
 
 pub fn render(d: &Diagnosis, now: u64, colour: bool) -> String {
@@ -724,7 +817,7 @@ pub fn render(d: &Diagnosis, now: u64, colour: bool) -> String {
             ..
         } => format!("{}, {} ({})", unit.enabled, unit.active, path.display()),
     };
-    let hook = match &d.hook {
+    let hooks = d.hooks.iter().map(|hook| match &hook.state {
         HookState::Installed(path) | HookState::Block(path, HookRuns::Other) => {
             format!("installed in {}", path.display())
         }
@@ -742,8 +835,15 @@ pub fn render(d: &Diagnosis, now: u64, colour: bool) -> String {
             "installed in {} (older form: runs `tazaa` by name)",
             path.display()
         ),
-        HookState::NotInstalled => format!("not installed (looked in ~/{})", RC_FILES.join(", ~/")),
-    };
+        HookState::NotInstalled => match hook.shell {
+            Shell::Bash => format!("not installed (looked in {})", hook.looked_in),
+            shell => format!(
+                "not installed for {} (looked in {})",
+                shell.name(),
+                hook.looked_in
+            ),
+        },
+    });
     let binary = format!(
         "{} {}{}",
         d.binary
@@ -752,13 +852,11 @@ pub fn render(d: &Diagnosis, now: u64, colour: bool) -> String {
         d.version,
         if d.on_path { "" } else { " (not on PATH)" }
     );
-    for (key, value) in [
-        ("config", config),
-        ("cache", cache),
-        ("timer", timer),
-        ("hook", hook),
-        ("binary", binary),
-    ] {
+    let rows = [("config", config), ("cache", cache), ("timer", timer)]
+        .into_iter()
+        .chain(hooks.map(|hook| ("hook", hook)))
+        .chain([("binary", binary)]);
+    for (key, value) in rows {
         let _ = writeln!(out, "  {key:<6}  {value}");
     }
 
@@ -898,7 +996,12 @@ mod tests {
                 service: true,
                 systemd: None,
             },
-            hook: HookState::Installed("/h/.bashrc".into()),
+            hooks: vec![ShellHook {
+                shell: Shell::Bash,
+                state: HookState::Installed("/h/.bashrc".into()),
+                login: true,
+                looked_in: String::new(),
+            }],
             binary: Some("/bin/tazaa".into()),
             on_path: true,
             version: "0.1.0",
@@ -1086,7 +1189,7 @@ mod tests {
             "TOML parse error at line 1".into(),
         );
         d.timer = TimerState::NotInstalled("/u/tazaa-refresh.timer".into());
-        d.hook = HookState::NotInstalled;
+        d.hooks[0].state = HookState::NotInstalled;
         let findings = d.findings(1);
         assert_eq!(findings[0].level, Level::Error);
         assert_eq!(

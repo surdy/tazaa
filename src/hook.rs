@@ -7,18 +7,51 @@
 //! It runs this binary by its absolute path rather than by name: on Debian
 //! and Ubuntu, `~/.profile` reads `~/.bashrc` before it puts `~/.local/bin`
 //! on PATH, so in a login shell (ssh) `tazaa` is not found by name yet.
+//!
+//! bash and zsh share one POSIX snippet; fish has its own syntax (and its
+//! own quoting rules, see [`fish_quote`]).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Shell {
     Bash,
+    Zsh,
+    Fish,
 }
 
-/// For `eval "$(tazaa init bash)"` or pasting into `~/.bashrc`.
+impl Shell {
+    pub const ALL: [Shell; 3] = [Shell::Bash, Shell::Zsh, Shell::Fish];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Shell::Bash => "bash",
+            Shell::Zsh => "zsh",
+            Shell::Fish => "fish",
+        }
+    }
+
+    /// The shell a program path such as `$SHELL` (`/usr/bin/zsh`) names.
+    pub fn from_program(path: &str) -> Option<Shell> {
+        let name = path.rsplit('/').next()?;
+        Shell::ALL.into_iter().find(|s| s.name() == name)
+    }
+
+    /// The user's login shell, from `$SHELL`, when it is one tazaa has a
+    /// hook for; bash otherwise.
+    pub fn login() -> Shell {
+        std::env::var("SHELL")
+            .ok()
+            .and_then(|s| Shell::from_program(&s))
+            .unwrap_or(Shell::Bash)
+    }
+}
+
+/// For `eval "$(tazaa init bash)"` or pasting into `~/.bashrc`; the same
+/// for zsh, where `$-`, `[ -t ]`, `case` and the quoting all work alike.
 ///
 /// `$-` contains `i` only in interactive shells; `-t 0`/`-t 1` additionally
 /// require a terminal on both ends, which rules out `bash -i` fed from a pipe
@@ -48,14 +81,63 @@ case $- in
 esac
 "#;
 
+/// For `tazaa init fish | source`, or a file in `~/.config/fish/conf.d/`.
+///
+/// fish reads `conf.d` for every shell, `fish -c` and scripts included, so
+/// `status is-interactive` comes first; the rest is the bash snippet's
+/// tests in fish syntax. fish has no `set -e`, so `or true` only keeps
+/// `$status` clean for whatever runs next.
+const FISH: &str = r#"# tazaa: show pending updates when an interactive shell starts.
+if status is-interactive; and test -t 0; and test -t 1; and test -x @EXE@
+    @EXE@ banner 2>/dev/null; or true
+end
+"#;
+
+const FISH_BY_NAME: &str = r#"# tazaa: show pending updates when an interactive shell starts.
+if status is-interactive; and test -t 0; and test -t 1; and command -q tazaa
+    command tazaa banner 2>/dev/null; or true
+end
+"#;
+
 /// The snippet that runs the binary at `exe`, or `tazaa` by name if `None`.
 pub fn snippet(shell: Shell, exe: Option<&Path>) -> String {
+    let exe = exe.and_then(Path::to_str);
     match shell {
-        Shell::Bash => match exe.and_then(Path::to_str) {
+        Shell::Bash | Shell::Zsh => match exe {
             Some(exe) => BASH.replace("@EXE@", &quote(exe)),
             None => BASH_BY_NAME.to_string(),
         },
+        Shell::Fish => match exe {
+            Some(exe) => FISH.replace("@EXE@", &fish_quote(exe)),
+            None => FISH_BY_NAME.to_string(),
+        },
     }
+}
+
+/// `text` as one fish word. Inside fish's single quotes `\\` and `\'` are
+/// escapes (unlike POSIX), and nothing else is special.
+pub fn fish_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\\', r"\\").replace('\'', r"\'"))
+}
+
+/// The word [`fish_quote`] wrote at the start of `text`, and the rest.
+pub fn fish_unquote(text: &str) -> Option<(String, &str)> {
+    let mut chars = text.strip_prefix('\'')?.char_indices();
+    let mut out = String::new();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\'' => return Some((out, &text[i + 2..])),
+            '\\' => match chars.next()? {
+                (_, c @ ('\\' | '\'')) => out.push(c),
+                (_, c) => {
+                    out.push('\\');
+                    out.push(c);
+                }
+            },
+            c => out.push(c),
+        }
+    }
+    None
 }
 
 /// `text` as one POSIX shell word, in single quotes (`'` becomes `'\''`).
@@ -142,5 +224,41 @@ mod tests {
         assert!(text.contains(r"[ -x '/opt/a b/it'\''s/tazaa' ]"), "{text}");
         assert!(text.contains(r"'/opt/a b/it'\''s/tazaa' banner"), "{text}");
         assert!(snippet(Shell::Bash, None).contains("command tazaa banner"));
+        assert_eq!(
+            snippet(Shell::Zsh, Some(Path::new("/x"))),
+            snippet(Shell::Bash, Some(Path::new("/x")))
+        );
+    }
+
+    #[test]
+    fn fish_quote_round_trips() {
+        for text in [
+            "/usr/bin/tazaa",
+            "/opt/my tools/ta'zaa",
+            r"/a\b/\'c\",
+            "$(x) `y` \"z\" (w)",
+        ] {
+            let quoted = fish_quote(text);
+            assert_eq!(
+                fish_unquote(&format!("{quoted} banner")),
+                Some((text.to_string(), " banner")),
+                "{quoted}"
+            );
+        }
+        assert_eq!(fish_quote(r"a'b\c"), r"'a\'b\\c'");
+        assert_eq!(fish_unquote("tazaa"), None);
+        assert_eq!(fish_unquote(r"'unterminated\'"), None);
+        let text = snippet(Shell::Fish, Some(Path::new("/opt/it's/tazaa")));
+        assert!(text.contains(r"test -x '/opt/it\'s/tazaa'"), "{text}");
+        assert!(text.contains(r"'/opt/it\'s/tazaa' banner"), "{text}");
+        assert!(snippet(Shell::Fish, None).contains("command tazaa banner"));
+    }
+
+    #[test]
+    fn login_shell_from_its_path() {
+        assert_eq!(Shell::from_program("/usr/bin/zsh"), Some(Shell::Zsh));
+        assert_eq!(Shell::from_program("fish"), Some(Shell::Fish));
+        assert_eq!(Shell::from_program("/bin/bash"), Some(Shell::Bash));
+        assert_eq!(Shell::from_program("/bin/tcsh"), None);
     }
 }

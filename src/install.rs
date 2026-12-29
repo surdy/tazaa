@@ -1,5 +1,6 @@
 //! `tazaa install` and `tazaa uninstall`: a systemd user timer that keeps the
-//! cache fresh, and the shell hook in `~/.bashrc`.
+//! cache fresh, and the shell hook in `~/.bashrc`, `~/.zshrc` or fish's
+//! `conf.d`.
 //!
 //! Everything is per-user and nothing needs root. The units go in
 //! `$XDG_CONFIG_HOME/systemd/user` (falling back to `~/.config/systemd/user`)
@@ -22,6 +23,18 @@
 //! before `~/.local/bin` is on PATH, and checks first that the file is
 //! there, so a moved or deleted binary leaves shells silent. Blocks written
 //! by older versions, which ran `tazaa` by name, are replaced the same way.
+//!
+//! zsh gets the same block in `${ZDOTDIR:-$HOME}/.zshrc`. fish gets a file
+//! of its own, `$XDG_CONFIG_HOME/fish/conf.d/tazaa.fish`, which fish reads
+//! at every start: nothing in `config.fish` is touched, and `uninstall`
+//! deletes the file, but only if its first line says `install` wrote it.
+//! The fish file holds the hook itself rather than running `init fish`, so
+//! a fish start costs no extra process.
+//!
+//! `install` sets up the login shell (`$SHELL`, bash if it is none of the
+//! three) and refreshes any other shell's hook it wrote before, so that
+//! running it again after moving the binary fixes every hook; `--shell`
+//! names the shells instead. `uninstall` removes the hooks of all three.
 
 use std::fs;
 use std::io::Write as _;
@@ -30,6 +43,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, bail};
+
+use crate::hook::Shell;
 
 pub const SERVICE: &str = "tazaa-refresh.service";
 pub const TIMER: &str = "tazaa-refresh.timer";
@@ -47,10 +62,36 @@ const END: &str = "# <<< tazaa <<<";
 /// The line older versions put in the block: `tazaa` by name.
 const OLD_HOOK: &str = r#"eval "$(tazaa init bash 2>/dev/null)""#;
 
-/// The block's line for the binary at `exe`.
-pub fn hook_line(exe: &str) -> String {
+/// The block's line for the binary at `exe`, in bash's or zsh's rc file.
+pub fn hook_line(shell: Shell, exe: &str) -> String {
     let exe = crate::hook::quote(exe);
-    format!(r#"if [ -x {exe} ]; then eval "$({exe} init bash 2>/dev/null)"; fi"#)
+    let shell = shell.name();
+    format!(r#"if [ -x {exe} ]; then eval "$({exe} init {shell} 2>/dev/null)"; fi"#)
+}
+
+/// The first line of the fish file `install` writes: how `uninstall` tells
+/// it from a file of the user's own.
+const FISH_HEADER: &str = "# Written by `tazaa install`; `tazaa uninstall` removes this file.";
+
+/// The whole fish hook file for the binary at `exe`.
+pub fn fish_file_text(exe: &str) -> String {
+    format!(
+        "{FISH_HEADER}\n{}",
+        crate::hook::snippet(Shell::Fish, Some(Path::new(exe)))
+    )
+}
+
+/// What the fish file `text` runs, or `None` if `install` did not write it.
+pub fn fish_runs(text: &str) -> Option<HookRuns> {
+    if text.lines().next() != Some(FISH_HEADER) {
+        return None;
+    }
+    let binary = text.lines().find_map(|line| {
+        let (_, rest) = line.split_once("; and test -x ")?;
+        let (exe, _) = crate::hook::fish_unquote(rest)?;
+        (fish_file_text(&exe) == text).then(|| PathBuf::from(exe))
+    });
+    Some(binary.map_or(HookRuns::Other, HookRuns::Binary))
 }
 
 /// What the hook block in an rc file runs.
@@ -75,7 +116,10 @@ pub fn hook_runs(text: &str) -> Option<HookRuns> {
     let binary = inner.iter().find_map(|line| {
         let rest = line.trim().strip_prefix("if [ -x ")?;
         let (exe, _) = crate::hook::unquote(rest)?;
-        (hook_line(&exe) == line.trim()).then(|| PathBuf::from(exe))
+        [Shell::Bash, Shell::Zsh]
+            .iter()
+            .any(|&shell| hook_line(shell, &exe) == line.trim())
+            .then(|| PathBuf::from(exe))
     });
     Some(binary.map_or(HookRuns::Other, HookRuns::Binary))
 }
@@ -103,8 +147,74 @@ fn home() -> Result<PathBuf> {
     ))
 }
 
-fn rc_file() -> Result<PathBuf> {
-    Ok(home()?.join(".bashrc"))
+/// Where `install` puts the hook for `shell`: the rc file holding the
+/// block for bash and zsh, the hook's own file for fish.
+pub fn hook_file(shell: Shell) -> Result<PathBuf> {
+    Ok(match shell {
+        Shell::Bash => home()?.join(".bashrc"),
+        Shell::Zsh => match std::env::var_os("ZDOTDIR").filter(|v| !v.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => home()?,
+        }
+        .join(".zshrc"),
+        Shell::Fish => config_dir()?.join("fish/conf.d/tazaa.fish"),
+    })
+}
+
+/// `$XDG_CONFIG_HOME`, falling back to `~/.config`.
+fn config_dir() -> Result<PathBuf> {
+    match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(dir) => Ok(PathBuf::from(dir)),
+        None => Ok(home()?.join(".config")),
+    }
+}
+
+/// fish's own startup file, where a hook added by hand would be.
+pub fn fish_config() -> Result<PathBuf> {
+    Ok(config_dir()?.join("fish/config.fish"))
+}
+
+/// Whether `text` runs tazaa's hook outside a block of ours: not in a
+/// comment, and not merely a mention (`alias up='tazaa banner'`).
+fn runs_tazaa(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        !line.starts_with('#')
+            && !line.starts_with("alias ")
+            && ["tazaa init", "tazaa banner", "tazaa' init", "tazaa' banner"]
+                .iter()
+                .any(|call| line.contains(call))
+    })
+}
+
+/// A file's text, or `None` if it does not exist.
+fn read_optional(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Whether `install` has put a hook in place for `shell` before.
+fn has_our_hook(shell: Shell) -> bool {
+    let Ok(Ok(Some(text))) = hook_file(shell).map(|path| read_optional(&path)) else {
+        return false;
+    };
+    match shell {
+        Shell::Fish => fish_runs(&text).is_some(),
+        Shell::Bash | Shell::Zsh => hook_runs(&text).is_some(),
+    }
+}
+
+/// The shells `install` sets up when none are named: the login shell, and
+/// every other one that already has a hook from an earlier `install`.
+fn default_shells() -> Vec<Shell> {
+    let login = Shell::login();
+    Shell::ALL
+        .into_iter()
+        .filter(|&shell| shell == login || has_our_hook(shell))
+        .collect()
 }
 
 /// The service file, if `tazaa install` has written one.
@@ -216,6 +326,8 @@ pub enum HookChange {
     Unchanged,
     /// The file already runs the hook outside our block; nothing added.
     Manual,
+    /// fish: a `tazaa.fish` of the user's own is in the way; left alone.
+    NotOurs,
 }
 
 /// The rc file text with the hook block, holding the line `hook`, added or
@@ -233,16 +345,7 @@ pub fn add_hook(text: &str, hook: &str) -> Result<(String, HookChange)> {
         out.push_str(&lines[end + 1..].concat());
         return Ok((out, HookChange::Updated));
     }
-    let manual = text.lines().any(|line| {
-        let line = line.trim_start();
-        // Not a comment, and not merely a mention (`alias up='tazaa banner'`).
-        !line.starts_with('#')
-            && !line.starts_with("alias ")
-            && ["tazaa init", "tazaa banner", "tazaa' init", "tazaa' banner"]
-                .iter()
-                .any(|call| line.contains(call))
-    });
-    if manual {
+    if runs_tazaa(text) {
         return Ok((text.to_string(), HookChange::Manual));
     }
     let mut out = text.to_string();
@@ -496,8 +599,69 @@ fn install_timer(exe: &Path, no_timer: bool, steps: &mut Steps) -> Result<TimerO
     }
 }
 
-/// `tazaa install`; `no_timer` leaves out the systemd timer.
-pub fn install(no_timer: bool) -> Result<ExitCode> {
+/// Add or update the hook for `shell` that runs `exe`. Returns the file the
+/// outcome is about.
+fn add_shell_hook(shell: Shell, exe: &str) -> Result<(PathBuf, HookChange)> {
+    let path = hook_file(shell)?;
+    if shell != Shell::Fish {
+        let text = read_optional(&path)?.unwrap_or_default();
+        let (new, change) = add_hook(&text, &hook_line(shell, exe))
+            .with_context(|| format!("in {}", path.display()))?;
+        if new != text {
+            write_atomic(&path, &new, 0o644)?;
+        }
+        return Ok((path, change));
+    }
+    let new = fish_file_text(exe);
+    let change = match read_optional(&path)? {
+        Some(text) if text == new => HookChange::Unchanged,
+        Some(text) if fish_runs(&text).is_some() => HookChange::Updated,
+        Some(_) => return Ok((path, HookChange::NotOurs)),
+        None => {
+            let config = fish_config()?;
+            if read_optional(&config)?.is_some_and(|text| runs_tazaa(&text)) {
+                return Ok((config, HookChange::Manual));
+            }
+            HookChange::Added
+        }
+    };
+    if change != HookChange::Unchanged {
+        write_atomic(&path, &new, 0o644)?;
+    }
+    Ok((path, change))
+}
+
+/// Remove the hook `install` added for `shell`; what to say about it, if
+/// anything (an rc file of a shell the user does not have is not worth a
+/// line, except `~/.bashrc`, as before zsh and fish were supported).
+fn remove_shell_hook(shell: Shell) -> Result<Option<String>> {
+    let path = hook_file(shell)?;
+    let shown = path.display();
+    let Some(text) = read_optional(&path)? else {
+        return Ok((shell == Shell::Bash).then(|| format!("No tazaa block in {shown}")));
+    };
+    if shell == Shell::Fish {
+        if fish_runs(&text).is_none() {
+            return Ok(Some(format!(
+                "Left {shown} as it is: `tazaa install` did not write it"
+            )));
+        }
+        fs::remove_file(&path).with_context(|| format!("removing {shown}"))?;
+        return Ok(Some(format!("Removed {shown}")));
+    }
+    match remove_hook(&text).with_context(|| format!("in {shown}"))? {
+        Some(new) => {
+            write_atomic(&path, &new, 0o644)?;
+            Ok(Some(format!("Removed the shell hook from {shown}")))
+        }
+        None => Ok(Some(format!("No tazaa block in {shown}"))),
+    }
+}
+
+/// `tazaa install`; `no_timer` leaves out the systemd timer. `shells` are
+/// the shells to add the hook for; none means the default (see the module
+/// docs).
+pub fn install(no_timer: bool, shells: &[Shell]) -> Result<ExitCode> {
     let exe = std::env::current_exe().context("finding this binary")?;
     let exe = fs::canonicalize(&exe).unwrap_or(exe);
     // The hook keeps a symlink to this binary as it is, so that upgrading
@@ -513,33 +677,36 @@ pub fn install(no_timer: bool) -> Result<ExitCode> {
         }
     }
     let hook_text = hook_exe.to_str().unwrap_or_default();
-    let rc = rc_file()?;
+    let mut shells = shells.to_vec();
+    if shells.is_empty() {
+        shells = default_shells();
+    }
     let mut steps = Steps { failed: false };
     let timer = install_timer(&exe, no_timer, &mut steps)?;
 
-    let hook = (|| -> Result<HookChange> {
-        let text = match fs::read_to_string(&rc) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(err) => return Err(err).with_context(|| format!("reading {}", rc.display())),
-        };
-        let (new, change) = add_hook(&text, &hook_line(hook_text))
-            .with_context(|| format!("in {}", rc.display()))?;
-        if new != text {
-            write_atomic(&rc, &new, 0o644)?;
+    for (i, &shell) in shells.iter().enumerate() {
+        if shells[..i].contains(&shell) {
+            continue;
         }
-        Ok(change)
-    })();
-    let rc_shown = rc.display();
-    match hook {
-        Ok(HookChange::Added) => println!("Added the shell hook to {rc_shown}"),
-        Ok(HookChange::Updated) => println!("Updated the shell hook in {rc_shown}"),
-        Ok(HookChange::Unchanged) => println!("The shell hook is already in {rc_shown}"),
-        Ok(HookChange::Manual) => println!(
-            "{rc_shown} already runs tazaa outside a tazaa block; left it as it is \
-             (`tazaa uninstall` will not remove that line)"
-        ),
-        Err(err) => steps.run("", Err(err)),
+        match add_shell_hook(shell, hook_text) {
+            Ok((path, change)) => {
+                let shown = path.display();
+                match change {
+                    HookChange::Added => println!("Added the shell hook to {shown}"),
+                    HookChange::Updated => println!("Updated the shell hook in {shown}"),
+                    HookChange::Unchanged => println!("The shell hook is already in {shown}"),
+                    HookChange::Manual => println!(
+                        "{shown} already runs tazaa outside a tazaa block; left it as it is \
+                         (`tazaa uninstall` will not remove that line)"
+                    ),
+                    HookChange::NotOurs => println!(
+                        "{shown} was not written by `tazaa install`; left it as it is, \
+                         so fish gets no hook from `tazaa install`"
+                    ),
+                }
+            }
+            Err(err) => steps.run("", Err(err)),
+        }
     }
 
     let skipped = matches!(timer, TimerOutcome::Skipped);
@@ -583,7 +750,6 @@ pub fn install(no_timer: bool) -> Result<ExitCode> {
 
 pub fn uninstall() -> Result<ExitCode> {
     let dir = unit_dir()?;
-    let rc = rc_file()?;
     let mut steps = Steps { failed: false };
     let service = dir.join(SERVICE);
     let timer = dir.join(TIMER);
@@ -652,24 +818,12 @@ pub fn uninstall() -> Result<ExitCode> {
         println!("No tazaa units in {}", dir.display());
     }
 
-    let hook = (|| -> Result<bool> {
-        let text = match fs::read_to_string(&rc) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(err).with_context(|| format!("reading {}", rc.display())),
-        };
-        match remove_hook(&text).with_context(|| format!("in {}", rc.display()))? {
-            Some(new) => {
-                write_atomic(&rc, &new, 0o644)?;
-                Ok(true)
-            }
-            None => Ok(false),
+    for shell in Shell::ALL {
+        match remove_shell_hook(shell) {
+            Ok(Some(what)) => println!("{what}"),
+            Ok(None) => {}
+            Err(err) => steps.run("", Err(err)),
         }
-    })();
-    match hook {
-        Ok(true) => println!("Removed the shell hook from {}", rc.display()),
-        Ok(false) => println!("No tazaa block in {}", rc.display()),
-        Err(err) => steps.run("", Err(err)),
     }
     if let Ok(cache) = crate::cache::Cache::default_location() {
         println!(
@@ -688,7 +842,7 @@ mod tests {
 
     #[test]
     fn hook_round_trips() {
-        let hook = hook_line(EXE);
+        let hook = hook_line(Shell::Bash, EXE);
         for original in ["", "alias ll='ls -l'\n", "export A=1"] {
             let (added, change) = add_hook(original, &hook).unwrap();
             assert_eq!(change, HookChange::Added);
@@ -711,7 +865,7 @@ mod tests {
     #[test]
     fn hook_line_quotes_the_path() {
         let exe = "/opt/my tools/it's/$x/tazaa";
-        let line = hook_line(exe);
+        let line = hook_line(Shell::Bash, exe);
         assert_eq!(
             line,
             r#"if [ -x '/opt/my tools/it'\''s/$x/tazaa' ]; then eval "$('/opt/my tools/it'\''s/$x/tazaa' init bash 2>/dev/null)"; fi"#
@@ -722,7 +876,7 @@ mod tests {
 
     #[test]
     fn hook_block_is_updated_in_place() {
-        let hook = hook_line(EXE);
+        let hook = hook_line(Shell::Bash, EXE);
         let text = format!("a\n{BEGIN}\nold line\n{END}\nb\n");
         assert_eq!(hook_runs(&text), Some(HookRuns::Other));
         let (new, change) = add_hook(&text, &hook).unwrap();
@@ -736,7 +890,7 @@ mod tests {
         let old = format!("export A=1\n\n{BEGIN}\n{OLD_HOOK}\n{END}\n");
         assert_eq!(hook_runs(&old), Some(HookRuns::ByName));
         assert_eq!(remove_hook(&old).unwrap().unwrap(), "export A=1\n");
-        let (new, change) = add_hook(&old, &hook_line(EXE)).unwrap();
+        let (new, change) = add_hook(&old, &hook_line(Shell::Bash, EXE)).unwrap();
         assert_eq!(change, HookChange::Updated);
         assert_eq!(hook_runs(&new), Some(HookRuns::Binary(EXE.into())));
         assert!(!new.contains(OLD_HOOK), "{new}");
@@ -745,7 +899,7 @@ mod tests {
 
     #[test]
     fn a_hand_written_hook_is_left_alone() {
-        let hook = hook_line(EXE);
+        let hook = hook_line(Shell::Bash, EXE);
         let text = "eval \"$(tazaa init bash)\"\n";
         assert_eq!(add_hook(text, &hook).unwrap().1, HookChange::Manual);
         assert_eq!(hook_runs(text), None);
@@ -769,10 +923,37 @@ mod tests {
 
     #[test]
     fn a_broken_block_is_refused() {
-        let hook = hook_line(EXE);
+        let hook = hook_line(Shell::Bash, EXE);
         assert!(add_hook(&format!("{BEGIN}\n{hook}\n"), &hook).is_err());
         assert!(remove_hook(&format!("{hook}\n{END}\n")).is_err());
         assert_eq!(hook_runs(&format!("{BEGIN}\n{hook}\n")), None);
+    }
+
+    #[test]
+    fn zsh_block_runs_init_zsh_and_is_recognised() {
+        let hook = hook_line(Shell::Zsh, EXE);
+        assert_eq!(
+            hook,
+            format!(r#"if [ -x '{EXE}' ]; then eval "$('{EXE}' init zsh 2>/dev/null)"; fi"#)
+        );
+        let (added, change) = add_hook("PROMPT='%% '\n", &hook).unwrap();
+        assert_eq!(change, HookChange::Added);
+        assert_eq!(hook_runs(&added), Some(HookRuns::Binary(EXE.into())));
+        assert_eq!(remove_hook(&added).unwrap().unwrap(), "PROMPT='%% '\n");
+    }
+
+    #[test]
+    fn fish_file_is_recognised_only_when_ours() {
+        for exe in [EXE, r"/opt/it's \ here/tazaa"] {
+            let text = fish_file_text(exe);
+            assert!(text.starts_with(FISH_HEADER), "{text}");
+            assert_eq!(fish_runs(&text), Some(HookRuns::Binary(exe.into())));
+        }
+        let edited = fish_file_text(EXE).replace("banner", "banner --x");
+        assert_eq!(fish_runs(&edited), Some(HookRuns::Other));
+        let own = crate::hook::snippet(Shell::Fish, Some(Path::new(EXE)));
+        assert_eq!(fish_runs(&own), None);
+        assert_eq!(fish_runs(""), None);
     }
 
     #[test]
