@@ -330,8 +330,9 @@ pub fn diagnose(cache: &Cache) -> Diagnosis {
     let (config, config_state) = load_config();
     // A source whose own options are invalid cannot be built; the defaults
     // still show the user what doctor knows.
-    let sources = source::all(&config)
-        .or_else(|_| source::all(&Config::default()))
+    let sources = source::with_plugins(&config)
+        .or_else(|_| source::with_plugins(&Config::default()))
+        .map(|(sources, _skipped)| sources)
         .unwrap_or_default();
     let jobs: Vec<(Box<dyn Source>, Settings)> = sources
         .into_iter()
@@ -386,8 +387,10 @@ fn load_config() -> (Config, ConfigState) {
         }
     };
     let checked = config::load().and_then(|config| {
-        let sources = source::all(&config)?;
-        config.check_known(&sources.iter().map(|s| s.id()).collect::<Vec<_>>())?;
+        let (sources, skipped) = source::with_plugins(&config)?;
+        let mut known: Vec<&str> = sources.iter().map(|s| s.id()).collect();
+        known.extend(skipped.ids.iter().map(String::as_str));
+        config.check_known(&known)?;
         Ok(config)
     });
     match checked {
