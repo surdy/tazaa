@@ -238,7 +238,9 @@ pub fn add_hook(text: &str, hook: &str) -> Result<(String, HookChange)> {
         // Not a comment, and not merely a mention (`alias up='tazaa banner'`).
         !line.starts_with('#')
             && !line.starts_with("alias ")
-            && (line.contains("tazaa init") || line.contains("tazaa banner"))
+            && ["tazaa init", "tazaa banner", "tazaa' init", "tazaa' banner"]
+                .iter()
+                .any(|call| line.contains(call))
     });
     if manual {
         return Ok((text.to_string(), HookChange::Manual));
@@ -391,12 +393,16 @@ fn user_bus() -> bool {
     std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists())
 }
 
-/// Whether systemd runs this machine (`sd_booted()`'s test). Asked only
-/// after `systemctl` failed without a user bus, to tell a machine with
-/// `systemctl` installed but no systemd (WSL without systemd, a container)
-/// from a real failure.
-fn systemd_booted() -> bool {
-    Path::new("/run/systemd/system").is_dir()
+/// Whether a failed `systemctl --user` means only that no user manager is
+/// running for this session, rather than a real failure: `systemctl` is
+/// there, but not the private socket every running user manager creates in
+/// `$XDG_RUNTIME_DIR/systemd/`. That is WSL without systemd, a container
+/// with `systemctl` (or D-Bus) but no systemd, or `su -` on a systemd
+/// machine, where `XDG_RUNTIME_DIR` is not set.
+fn no_manager_running() -> bool {
+    let private = std::env::var_os("XDG_RUNTIME_DIR")
+        .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists());
+    !private && crate::source::find_program("systemctl").is_some()
 }
 
 /// Why there is no systemd user instance to give the timer to, if there is
@@ -468,16 +474,16 @@ fn install_timer(exe: &Path, no_timer: bool, steps: &mut Steps) -> Result<TimerO
             println!("Enabled {TIMER} (soon after login, then hourly) and started a first refresh");
             Ok(TimerOutcome::Enabled)
         }
-        // systemctl is there, but systemd is not (WSL without systemd):
-        // the same as having no systemctl. The units just written are of
-        // no use to anything.
-        Err(err) if !user_bus() && !systemd_booted() => {
+        // systemctl is there, but no user manager for it to talk to: the
+        // same as having no systemctl. The units just written are of no
+        // use to anything.
+        Err(err) if no_manager_running() => {
             for path in written {
                 let _ = fs::remove_file(path);
                 println!("Removed {} again", path.display());
             }
             skip(Some(&format!(
-                "no systemd user instance is reachable (systemd is not running: {err:#})"
+                "no systemd user instance is reachable (none is running for this session: {err:#})"
             )))
         }
         Err(err) => {
@@ -591,12 +597,14 @@ pub fn uninstall() -> Result<ExitCode> {
         println!("No systemctl and no user bus, so there is no timer to stop");
     }
 
-    // A failure with neither a user bus nor systemd running (WSL without
-    // systemd) means there is no timer to stop either. Returns whether
-    // systemd is still worth asking.
+    // A failure because no user manager runs for this session (WSL without
+    // systemd) means there is no timer to stop here either. Returns
+    // whether systemd is still worth asking.
     let stop = |what: &str, args: &[&str], steps: &mut Steps| match systemctl(args) {
-        Err(_) if !user_bus() && !systemd_booted() => {
-            println!("systemd is not running, so there is no timer to stop");
+        Err(_) if no_manager_running() => {
+            println!(
+                "No systemd user manager is running for this session, so there is no timer to stop"
+            );
             false
         }
         result => {
@@ -751,6 +759,12 @@ mod tests {
             HookChange::Added
         );
         assert_eq!(remove_hook(text).unwrap(), None);
+        // Nor is `tazaa init bash >> ~/.bashrc`, by full path, or a
+        // hand-written line that runs it so.
+        let pasted = crate::hook::snippet(crate::hook::Shell::Bash, Some(Path::new(EXE)));
+        assert_eq!(add_hook(&pasted, &hook).unwrap().1, HookChange::Manual);
+        let by_path = format!("eval \"$('{EXE}' init bash)\"\n");
+        assert_eq!(add_hook(&by_path, &hook).unwrap().1, HookChange::Manual);
     }
 
     #[test]

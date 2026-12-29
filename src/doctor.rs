@@ -34,7 +34,12 @@ pub const SERVICE_UNIT: &str = "tazaa-refresh.service";
 /// call, by name or by quoted path (not just any mention of `tazaa banner`,
 /// such as an alias). The block `tazaa install` writes is recognised first.
 // Keep in step with `tazaa init bash` (`src/hook.rs`).
-const HOOK_MARKERS: [&str; 3] = ["tazaa init", "command tazaa banner", "tazaa' banner"];
+const HOOK_MARKERS: [&str; 4] = [
+    "tazaa init",
+    "command tazaa banner",
+    "tazaa' init",
+    "tazaa' banner",
+];
 /// Rc files bash reads at startup, relative to the home directory.
 const RC_FILES: [&str; 3] = [".bashrc", ".bash_profile", ".profile"];
 

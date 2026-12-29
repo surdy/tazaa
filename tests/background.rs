@@ -240,6 +240,9 @@ fn install_no_timer_leaves_systemd_alone() {
 fn install_fails_when_systemd_is_there_but_enabling_fails() {
     let home = Home::new("install-enable-fails");
     fs::write(home.path("run/bus"), "").unwrap();
+    // The socket a running user manager creates.
+    fs::create_dir_all(home.path("run/systemd")).unwrap();
+    fs::write(home.path("run/systemd/private"), "").unwrap();
     home.sandbox.fake(
         "systemctl",
         "echo 'Failed to enable unit: Access denied' >&2; exit 1",
@@ -250,6 +253,51 @@ fn install_fails_when_systemd_is_there_but_enabling_fails() {
     assert!(stderr(&out).contains("the timer is not running"), "{out:?}");
     // The hook is added all the same.
     assert!(stdout(&out).contains("Added the shell hook"), "{out:?}");
+}
+
+#[test]
+fn install_and_uninstall_succeed_when_systemctl_finds_no_user_manager() {
+    // systemctl is there, but no user manager runs for this session: WSL
+    // without systemd, or `su -` on a systemd machine.
+    let home = Home::new("install-no-manager");
+    let log = home.path("systemctl.log").display().to_string();
+    home.sandbox.fake(
+        "systemctl",
+        &format!(
+            r#"echo "$*" >> "{log}"; echo 'Failed to connect to bus: No medium found' >&2; exit 1"#
+        ),
+    );
+    let out = home.tazaa(&["install"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stderr(&out)
+            .contains("skipped the background timer: no systemd user instance is reachable"),
+        "{out:?}"
+    );
+    assert!(stderr(&out).contains("No medium found"), "{out:?}");
+    assert!(stdout(&out).contains("Added the shell hook"), "{out:?}");
+    // The units it wrote are gone again.
+    assert!(
+        !home
+            .path("config/systemd/user/tazaa-refresh.service")
+            .exists()
+    );
+    assert!(
+        !home
+            .path("config/systemd/user/tazaa-refresh.timer")
+            .exists()
+    );
+
+    // Units left from elsewhere: removed, and not an error.
+    let units = home.path("config/systemd/user");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(units.join("tazaa-refresh.timer"), "").unwrap();
+    fs::write(units.join("tazaa-refresh.service"), "").unwrap();
+    let out = home.tazaa(&["uninstall"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("no timer to stop"), "{out:?}");
+    assert!(!units.join("tazaa-refresh.timer").exists());
+    assert!(!units.join("tazaa-refresh.service").exists());
 }
 
 #[test]

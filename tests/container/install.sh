@@ -141,7 +141,7 @@ EOF
 chmod +x /usr/local/bin/systemctl
 out=$(as_user "tazaa install" 2>&1) || fail "tazaa install failed with systemctl but no systemd: $out"
 echo "$out"
-echo "$out" | grep -q "skipped the background timer: no systemd user instance is reachable (systemd is not running" || fail "expected the skipped-timer warning"
+echo "$out" | grep -q "skipped the background timer: no systemd user instance is reachable (none is running for this session" || fail "expected the skipped-timer warning"
 [ ! -e "$units/tazaa-refresh.service" ] || fail "service unit left without systemd"
 [ ! -e "$units/tazaa-refresh.timer" ] || fail "timer unit left without systemd"
 out=$(as_user "tazaa uninstall" 2>&1) || fail "tazaa uninstall failed with systemctl but no systemd: $out"
@@ -152,7 +152,7 @@ cmp /tmp/bashrc.orig "$rc" || fail "~/.bashrc is not back to what it was"
 as_user "mkdir -p $units && touch $units/tazaa-refresh.timer $units/tazaa-refresh.service"
 out=$(as_user "tazaa uninstall" 2>&1) || fail "tazaa uninstall of leftover units failed: $out"
 echo "$out"
-echo "$out" | grep -q "systemd is not running, so there is no timer to stop" || fail "expected the no-systemd note"
+echo "$out" | grep -q "No systemd user manager is running for this session, so there is no timer to stop" || fail "expected the no-systemd note"
 [ ! -e "$units/tazaa-refresh.timer" ] || fail "timer unit left behind"
 echo PASS
 '
