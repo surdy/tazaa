@@ -1,0 +1,447 @@
+//! End-to-end runs of `install`/`uninstall`, the refresh lock and the
+//! banner's stale kick, all inside a sandboxed HOME with a fake `systemctl`
+//! that only records its arguments.
+
+mod common;
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::{Sandbox, fixture, stdout};
+
+/// A sandbox with its own HOME, runtime dir, and `tazaa` on PATH.
+struct Home {
+    sandbox: Sandbox,
+}
+
+impl Home {
+    fn new(name: &str) -> Self {
+        let sandbox = Sandbox::new(name);
+        for dir in ["home", "run", "config", "cache"] {
+            fs::create_dir_all(sandbox.root.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_tazaa"), sandbox.root.join("bin/tazaa"))
+            .unwrap();
+        let log = sandbox.root.join("systemctl.log").display().to_string();
+        sandbox.fake("systemctl", &format!(r#"echo "$*" >> "{log}""#));
+        Self { sandbox }
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.sandbox.root.join(rel)
+    }
+
+    /// Nothing from the real environment: no real HOME, units or cache.
+    fn command(&self, program: &str, args: &[&str]) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .env_clear()
+            .env("HOME", self.path("home"))
+            .env("PATH", self.path("bin"))
+            .env("XDG_CACHE_HOME", self.path("cache"))
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("XDG_RUNTIME_DIR", self.path("run"))
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn tazaa(&self, args: &[&str]) -> Output {
+        self.command(env!("CARGO_BIN_EXE_tazaa"), args)
+            .output()
+            .unwrap()
+    }
+
+    fn read(&self, rel: &str) -> String {
+        fs::read_to_string(self.path(rel)).unwrap_or_default()
+    }
+
+    /// A flatpak that takes `secs` to list updates and logs each listing.
+    fn slow_flatpak(&self, secs: u32) {
+        let log = self.path("flatpak.log").display().to_string();
+        self.sandbox.fake(
+            "flatpak",
+            &format!(
+                r#"case "$1 $2" in
+  "remote-ls --system") echo run >> "{log}"; /bin/sleep {secs}; /bin/cat "{updates}" ;;
+  "list --system") /bin/cat "{installed}" ;;
+esac"#,
+                updates = fixture("flatpak-remote-ls-updates.txt"),
+                installed = fixture("flatpak-list.txt"),
+            ),
+        );
+    }
+
+    fn flatpak_runs(&self) -> usize {
+        self.read("flatpak.log").lines().count()
+    }
+
+    /// Wait for a background refresh to finish, so nothing is left running
+    /// when the sandbox is removed.
+    fn wait_for_refresh(&self, within: Duration) -> bool {
+        wait_for(within, || self.path("cache/tazaa/.last-refresh").exists())
+    }
+}
+
+fn wait_for(within: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    done()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn exe() -> PathBuf {
+    fs::canonicalize(env!("CARGO_BIN_EXE_tazaa")).unwrap()
+}
+
+// --- install and uninstall --------------------------------------------------
+
+#[test]
+fn install_adds_timer_and_hook_once_and_uninstall_removes_them() {
+    let home = Home::new("install");
+    let original = "alias ll='ls -l'\n";
+    fs::write(home.path("home/.bashrc"), original).unwrap();
+
+    let out = home.tazaa(&["install"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains(&exe().display().to_string()), "{text}");
+    assert!(text.contains("Added the shell hook"), "{text}");
+    assert!(!text.contains("not on your PATH"), "{text}");
+
+    let service = home.read("config/systemd/user/tazaa-refresh.service");
+    let timer = home.read("config/systemd/user/tazaa-refresh.timer");
+    assert!(
+        service.contains(&format!("ExecStart=\"{}\" refresh", exe().display())),
+        "{service}"
+    );
+    assert!(service.contains("SuccessExitStatus=3"), "{service}");
+    assert!(service.contains("IOSchedulingClass=idle"), "{service}");
+    assert!(timer.contains("OnCalendar=hourly"), "{timer}");
+    assert!(timer.contains("Persistent=true"), "{timer}");
+    assert_eq!(
+        home.read("systemctl.log"),
+        "--user daemon-reload\n\
+         --user enable --now tazaa-refresh.timer\n\
+         --user start --no-block tazaa-refresh.service\n"
+    );
+    let rc = home.read("home/.bashrc");
+    assert!(rc.starts_with(original), "{rc}");
+    assert_eq!(rc.matches("tazaa init bash").count(), 1, "{rc}");
+
+    // Again: nothing duplicated.
+    let out = home.tazaa(&["install"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("already in"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("Unchanged"), "{}", stdout(&out));
+    assert_eq!(home.read("home/.bashrc"), rc);
+
+    fs::write(home.path("systemctl.log"), "").unwrap();
+    let out = home.tazaa(&["uninstall"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("Removed the shell hook"), "{out:?}");
+    assert!(
+        !home
+            .path("config/systemd/user/tazaa-refresh.service")
+            .exists()
+    );
+    assert!(
+        !home
+            .path("config/systemd/user/tazaa-refresh.timer")
+            .exists()
+    );
+    assert_eq!(home.read("home/.bashrc"), original);
+    assert_eq!(
+        home.read("systemctl.log"),
+        "--user disable --now tazaa-refresh.timer\n--user daemon-reload\n"
+    );
+
+    // Nothing left to remove is not an error.
+    let out = home.tazaa(&["uninstall"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("No tazaa block"), "{out:?}");
+}
+
+#[test]
+fn install_without_systemctl_still_adds_the_hook_and_says_so() {
+    let home = Home::new("install-nosystemd");
+    home.sandbox.remove("systemctl");
+    let out = home.tazaa(&["install"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr(&out).contains("systemctl is not on PATH"), "{out:?}");
+    assert!(stderr(&out).contains("still start a refresh"), "{out:?}");
+    assert!(stdout(&out).contains("Added the shell hook"), "{out:?}");
+    assert!(home.read("home/.bashrc").contains("tazaa init bash"));
+}
+
+#[test]
+fn install_warns_when_tazaa_is_not_on_path() {
+    let home = Home::new("install-nopath");
+    home.sandbox.remove("tazaa");
+    let out = home.tazaa(&["install"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("not on your PATH"), "{out:?}");
+}
+
+#[test]
+fn install_follows_a_symlinked_bashrc() {
+    let home = Home::new("install-symlink");
+    fs::write(home.path("dotfiles-bashrc"), "export A=1\n").unwrap();
+    std::os::unix::fs::symlink(home.path("dotfiles-bashrc"), home.path("home/.bashrc")).unwrap();
+    assert!(home.tazaa(&["install"]).status.success());
+    assert!(home.path("home/.bashrc").is_symlink());
+    assert!(home.read("dotfiles-bashrc").contains("tazaa init bash"));
+    assert!(home.tazaa(&["uninstall"]).status.success());
+    assert_eq!(home.read("dotfiles-bashrc"), "export A=1\n");
+}
+
+// --- the lock ---------------------------------------------------------------
+
+#[test]
+fn concurrent_refreshes_run_once() {
+    let home = Home::new("lock");
+    home.slow_flatpak(2);
+    let spawn = || {
+        home.command(env!("CARGO_BIN_EXE_tazaa"), &["refresh"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = spawn();
+    // Let the first one take the lock.
+    assert!(wait_for(Duration::from_secs(5), || home.flatpak_runs() == 1));
+    let started = Instant::now();
+    let second = spawn().wait_with_output().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(second.status.success(), "{second:?}");
+    // Quiet when not on a terminal (the timer, the kick).
+    assert!(
+        second.stdout.is_empty() && second.stderr.is_empty(),
+        "{second:?}"
+    );
+
+    let first = first.wait_with_output().unwrap();
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(home.flatpak_runs(), 1);
+    assert!(home.path("cache/tazaa/flatpak.json").exists());
+}
+
+#[test]
+fn status_refresh_waits_for_a_background_refresh() {
+    let home = Home::new("lock-status");
+    home.slow_flatpak(1);
+    let background = home
+        .command(env!("CARGO_BIN_EXE_tazaa"), &["refresh"])
+        .spawn()
+        .unwrap();
+    assert!(wait_for(Duration::from_secs(5), || home.flatpak_runs() == 1));
+    let out = home.tazaa(&["status", "--refresh"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stderr(&out).contains("waiting for a background refresh"),
+        "{out:?}"
+    );
+    assert!(stdout(&out).contains("flatpak: 3 updates"), "{out:?}");
+    // Then it checked again itself, as --refresh asks.
+    assert_eq!(home.flatpak_runs(), 2);
+    let _ = { background }.wait();
+}
+
+#[test]
+fn a_failing_source_exits_with_its_own_status() {
+    let home = Home::new("exit-code");
+    home.sandbox.fake("flatpak", "echo boom >&2; exit 1");
+    let out = home.tazaa(&["refresh"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+}
+
+// --- the stale kick ---------------------------------------------------------
+
+#[test]
+fn stale_kick_runs_detached_and_outlives_the_shell() {
+    let home = Home::new("kick-detached");
+    home.slow_flatpak(3);
+    let started = Instant::now();
+    let out = home
+        .command("/bin/bash", &["-c", "tazaa banner; echo prompt"])
+        .output()
+        .unwrap();
+    // The shell got its prompt long before the 3s check could finish.
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(stdout(&out), "prompt\n");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert!(!home.path("cache/tazaa/flatpak.json").exists());
+
+    // The shell is gone; the refresh it started finishes anyway.
+    assert!(home.wait_for_refresh(Duration::from_secs(15)));
+    assert!(home.path("cache/tazaa/flatpak.json").exists());
+    // And the next shell sees what it found.
+    let out = home.tazaa(&["banner"]);
+    assert!(stdout(&out).contains("flatpak  3 updates"), "{out:?}");
+}
+
+#[test]
+fn stale_kick_survives_the_terminal_closing() {
+    let home = Home::new("kick-terminal");
+    let Some(script) = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("script"))
+            .find(|p| p.is_file())
+    }) else {
+        eprintln!("skipping: no `script` to provide a terminal");
+        return;
+    };
+    home.slow_flatpak(3);
+    assert!(home.tazaa(&["install"]).status.success());
+    // The unit is installed but no user bus: the kick spawns the refresh.
+    let rc = home.path("home/.bashrc").display().to_string();
+    let line = format!("/bin/bash --rcfile {rc} -i -c true");
+    let started = Instant::now();
+    let out = home
+        .command(
+            script.to_str().unwrap(),
+            &["-q", "-e", "-c", &line, "/dev/null"],
+        )
+        .env("TERM", "dumb")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    // The terminal (and its session) is closed now.
+    assert!(!home.path("cache/tazaa/flatpak.json").exists());
+    assert!(home.wait_for_refresh(Duration::from_secs(15)));
+    assert!(home.path("cache/tazaa/flatpak.json").exists());
+}
+
+#[test]
+fn concurrent_kicks_start_one_refresh() {
+    let home = Home::new("kick-concurrent");
+    home.slow_flatpak(2);
+    let banners: Vec<_> = (0..4)
+        .map(|_| {
+            home.command(env!("CARGO_BIN_EXE_tazaa"), &["banner"])
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut banner in banners {
+        assert!(banner.wait().unwrap().success());
+    }
+    assert!(home.wait_for_refresh(Duration::from_secs(15)));
+    // Give any second refresh time to (wrongly) get going.
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(home.flatpak_runs(), 1);
+}
+
+#[test]
+fn fresh_cache_does_not_kick_and_a_recent_kick_backs_off() {
+    let home = Home::new("kick-fresh");
+    home.slow_flatpak(0);
+    assert!(home.tazaa(&["refresh"]).status.success());
+    assert_eq!(home.flatpak_runs(), 1);
+    // Everything was just checked.
+    assert!(home.tazaa(&["banner"]).status.success());
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(home.flatpak_runs(), 1);
+
+    // Stale, but a refresh was attempted moments ago: no new one.
+    let entry = home.path("cache/tazaa/flatpak.json");
+    let text = fs::read_to_string(&entry).unwrap();
+    let old = set_checked_at(&text, 1);
+    fs::write(&entry, old).unwrap();
+    assert!(home.tazaa(&["banner"]).status.success());
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(home.flatpak_runs(), 1);
+
+    // Once the back-off has passed, the stale entry is refreshed.
+    fs::remove_file(home.path("cache/tazaa/.last-attempt")).unwrap();
+    fs::remove_file(home.path("cache/tazaa/.last-refresh")).unwrap();
+    assert!(home.tazaa(&["banner"]).status.success());
+    assert!(home.wait_for_refresh(Duration::from_secs(15)));
+    assert_eq!(home.flatpak_runs(), 2);
+}
+
+/// A cache entry with its check moved back in time.
+fn set_checked_at(json: &str, value: u64) -> String {
+    let mut entry: serde_json::Value = serde_json::from_str(json).unwrap();
+    entry["checked_at"] = value.into();
+    entry.to_string()
+}
+
+#[test]
+fn kick_goes_through_the_installed_service() {
+    let home = Home::new("kick-systemd");
+    home.slow_flatpak(0);
+    assert!(home.tazaa(&["install"]).status.success());
+    fs::write(home.path("systemctl.log"), "").unwrap();
+    // A reachable user bus.
+    fs::write(home.path("run/bus"), "").unwrap();
+
+    for _ in 0..3 {
+        assert!(home.tazaa(&["banner"]).status.success());
+    }
+    assert!(wait_for(Duration::from_secs(5), || !home
+        .read("systemctl.log")
+        .is_empty()));
+    thread::sleep(Duration::from_millis(300));
+    // Once, thanks to the back-off; and nothing spawned directly.
+    assert_eq!(
+        home.read("systemctl.log"),
+        "--user start --no-block tazaa-refresh.service\n"
+    );
+    assert_eq!(home.flatpak_runs(), 0);
+}
+
+#[test]
+fn kick_without_a_matching_unit_spawns_the_refresh_itself() {
+    let home = Home::new("kick-moved");
+    home.slow_flatpak(0);
+    assert!(home.tazaa(&["install"]).status.success());
+    fs::write(home.path("systemctl.log"), "").unwrap();
+    fs::write(home.path("run/bus"), "").unwrap();
+    // The unit points at a binary that is no longer there.
+    let unit = home.path("config/systemd/user/tazaa-refresh.service");
+    let text = fs::read_to_string(&unit).unwrap();
+    fs::write(
+        &unit,
+        text.replace(&exe().display().to_string(), "/gone/tazaa"),
+    )
+    .unwrap();
+
+    assert!(home.tazaa(&["banner"]).status.success());
+    assert!(home.wait_for_refresh(Duration::from_secs(15)));
+    assert_eq!(home.flatpak_runs(), 1);
+    assert_eq!(home.read("systemctl.log"), "");
+}
+
+#[test]
+fn banner_stays_quiet_when_the_kick_cannot_run() {
+    let home = Home::new("kick-broken");
+    // An unwritable cache directory: no stamps, no lock, no refresh.
+    fs::write(home.path("cache/tazaa"), "not a directory").unwrap();
+    let out = home.tazaa(&["banner"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+    // The refresh it may have started fails at once; let it, before the
+    // sandbox goes.
+    thread::sleep(Duration::from_millis(500));
+}

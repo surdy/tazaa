@@ -1,9 +1,11 @@
 mod apt_helper;
+mod background;
 mod banner;
 mod cache;
 mod config;
 mod doctor;
 mod hook;
+mod install;
 mod refresh;
 mod report;
 mod rules;
@@ -55,6 +57,11 @@ enum Command {
         #[command(subcommand)]
         command: apt_helper::AptCommand,
     },
+    /// Refresh in the background with a systemd user timer, and add the
+    /// shell hook to ~/.bashrc
+    Install,
+    /// Remove the timer, its service and the shell hook added by `install`
+    Uninstall,
 }
 
 fn main() -> ExitCode {
@@ -77,12 +84,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match command {
         Command::Banner => {
             banner::print();
+            background::kick_if_stale();
             return Ok(ExitCode::SUCCESS);
         }
         Command::Init { shell } => {
             print!("{}", hook::snippet(shell));
             return Ok(ExitCode::SUCCESS);
         }
+        Command::Install => return install::install(),
+        Command::Uninstall => return install::uninstall(),
         _ => {}
     }
     let cache = Cache::default_location()?;
@@ -91,10 +101,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Doctor => Ok(doctor::run(&cache)),
         Command::Status { refresh: live } => {
             let config = load_config()?;
-            if live {
-                // A failed check is recorded in the cache and shown below, so
-                // the status view itself still succeeds.
-                let _ = refresh::refresh(&cache, &config, true)?;
+            // A failed check is recorded in the cache and shown below, so
+            // the status view itself still succeeds.
+            if live && !background::refresh_for_status(&cache, &config)? {
+                eprintln!(
+                    "tazaa: a background refresh is still running; showing the cache as it is"
+                );
             }
             let mut entries = cache.read_all();
             entries.retain(|e| config.shows(&e.source));
@@ -103,7 +115,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             print!("{}", status::render(&entries, now(), colour));
             Ok(ExitCode::SUCCESS)
         }
-        Command::Banner | Command::Init { .. } | Command::Apt { .. } => {
+        Command::Banner
+        | Command::Init { .. }
+        | Command::Apt { .. }
+        | Command::Install
+        | Command::Uninstall => {
             unreachable!("handled above")
         }
     }
@@ -111,13 +127,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
 
 /// Check each applicable source that is due and record what it found, or
 /// why it failed. A failing source is recorded, reported on stderr and
-/// reflected in the exit status, but does not stop the others.
+/// reflected in the exit status ([`install::SOURCE_FAILED`]), but does not
+/// stop the others. Does nothing if another refresh is already running.
 fn refresh(cache: &Cache, force: bool) -> Result<ExitCode> {
     let config = load_config()?;
-    Ok(if refresh::refresh(cache, &config, force)? {
+    Ok(if background::refresh(cache, &config, force)? {
         ExitCode::SUCCESS
     } else {
-        ExitCode::FAILURE
+        ExitCode::from(install::SOURCE_FAILED)
     })
 }
 

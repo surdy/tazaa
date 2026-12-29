@@ -132,6 +132,7 @@ fn banner_does_not_hang_on_a_fifo_in_the_cache() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_tazaa"))
         .arg("banner")
         .env("XDG_CACHE_HOME", sandbox.root.join("cache"))
+        .env("TAZAA_NO_KICK", "1")
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -234,6 +235,7 @@ impl Shell {
             .env("XDG_CACHE_HOME", self.sandbox.root.join("cache"))
             .env("SHELL", bash())
             .env("TERM", "dumb")
+            .env("TAZAA_NO_KICK", "1")
             .envs(env.iter().copied())
             .stdin(Stdio::null());
         cmd

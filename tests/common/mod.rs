@@ -50,6 +50,8 @@ impl Sandbox {
             .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("HOME", self.root.join("home"))
+            // The banner's stale kick would refresh behind the test's back.
+            .env("TAZAA_NO_KICK", "1")
             .output()
             .unwrap()
     }

@@ -49,7 +49,7 @@ pub fn refresh(cache: &Cache, config: &Config, force: bool) -> Result<bool> {
 }
 
 /// Whether a cached result is recent enough to skip a new check.
-fn is_fresh(entry: &CacheEntry, interval: Duration, now: u64) -> bool {
+pub(crate) fn is_fresh(entry: &CacheEntry, interval: Duration, now: u64) -> bool {
     let wait = match entry.outcome {
         Outcome::Ok { .. } => interval,
         Outcome::Error { .. } => interval.min(ERROR_RETRY),
