@@ -1,0 +1,3 @@
+com.github.tchx84.Flatseal	2.5.0	stable
+org.kde.Platform		6.9
+org.freedesktop.Platform	freedesktop-sdk-25.08.6	25.08

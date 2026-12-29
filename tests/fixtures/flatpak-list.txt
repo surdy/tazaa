@@ -1,0 +1,5 @@
+com.github.tchx84.Flatseal	2.4.1	stable
+io.github.flattool.Warehouse	2.2.0	stable
+org.kde.Platform		6.9
+org.freedesktop.Platform	freedesktop-sdk-24.08.30	24.08
+org.freedesktop.Platform	freedesktop-sdk-25.08.4	25.08

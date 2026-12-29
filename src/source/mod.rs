@@ -1,0 +1,49 @@
+//! Update sources. Each one knows how to tell whether it applies to this
+//! machine and how to produce a [`Report`].
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+
+use crate::report::Report;
+
+pub mod flatpak;
+
+pub trait Source {
+    /// Stable identifier; also the cache file name.
+    fn id(&self) -> &'static str;
+    /// Whether this source applies to this machine at all.
+    fn detect(&self) -> bool;
+    /// Look for pending updates. May be slow and may touch the network.
+    fn check(&self) -> Result<Report>;
+}
+
+pub fn all() -> Vec<Box<dyn Source>> {
+    vec![Box::new(flatpak::Flatpak)]
+}
+
+/// Locate an executable on `PATH`.
+pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Run a command in the C locale and return its stdout, failing with the
+/// command's own stderr when it exits non-zero.
+pub(crate) fn run(program: &str, args: &[&str]) -> Result<String> {
+    let shown = format!("{program} {}", args.join(" "));
+    let output = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .with_context(|| format!("running `{shown}`"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let reason = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        bail!("`{shown}` failed ({}): {}", output.status, reason.trim());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
