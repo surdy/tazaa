@@ -72,8 +72,23 @@ and takes effect at the next boot.
 
 ## Install
 
-There are no prebuilt binaries yet. You need a recent stable Rust toolchain
-(from [rustup](https://rustup.rs) or your distro) and a C linker.
+Each [release](https://github.com/surdy/tazaa/releases) has a static binary
+for x86_64 and aarch64 Linux that runs on any distro. This downloads the
+latest one into `~/.local/bin`:
+
+```sh
+mkdir -p ~/.local/bin
+curl -fsSL "https://github.com/surdy/tazaa/releases/latest/download/tazaa-$(uname -m)-linux.tar.gz" \
+  | tar -xz -C ~/.local/bin tazaa
+```
+
+To update, run it again. Each release also has a `SHA256SUMS` file if you
+want to check the download first.
+
+### Build from source
+
+You need a recent stable Rust toolchain (from [rustup](https://rustup.rs)
+or your distro) and a C linker.
 
 Build and install straight from GitHub:
 
