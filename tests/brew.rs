@@ -51,12 +51,9 @@ fn outdated_formulae_and_casks_are_shown() {
     let log = fs::read_to_string(sandbox.root.join("brew.log")).unwrap();
     assert_eq!(
         log,
-        "update --quiet auto=1 hints=1\noutdated --json=v2 auto=1 hints=1\n\
-         vulns --json gh node python@3.13 someone/tap/tool auto=1 hints=1\n"
+        "update --quiet auto=1 hints=1\noutdated --json=v2 auto=1 hints=1\n"
     );
 
-    // A brew without `vulns` reports exactly as before: nothing critical,
-    // no error, no note.
     let text = stdout(&sandbox.tazaa(&["status"]));
     assert!(
         text.contains("brew: 5 updates (checked just now)"),
@@ -98,6 +95,7 @@ fn without_brew_the_source_does_not_apply() {
 fn vulnerable_formulae_are_critical() {
     let sandbox = Sandbox::new("brew-vulnerable");
     vulnerable_brew(&sandbox);
+    sandbox.config("[sources.brew]\ncheck_vulnerabilities = true\n");
 
     let refresh = sandbox.tazaa(&["refresh"]);
     assert!(refresh.status.success(), "{refresh:?}");
@@ -125,10 +123,30 @@ fn vulnerable_formulae_are_critical() {
 }
 
 #[test]
-fn vulnerability_check_can_be_turned_off() {
+fn a_brew_without_vulns_reports_as_before() {
+    let sandbox = Sandbox::new("brew-no-vulns");
+    brew_with(&sandbox, "brew-outdated.json");
+    sandbox.config("[sources.brew]\ncheck_vulnerabilities = true\n");
+
+    assert!(sandbox.tazaa(&["refresh"]).status.success());
+    let log = fs::read_to_string(sandbox.root.join("brew.log")).unwrap();
+    assert!(
+        log.contains("vulns --json gh node python@3.13 someone/tap/tool"),
+        "{log}"
+    );
+    // Nothing critical, no error, no note.
+    let text = stdout(&sandbox.tazaa(&["status"]));
+    assert!(
+        text.contains("brew: 5 updates (checked just now)"),
+        "{text}"
+    );
+    assert!(!text.contains("note:"), "{text}");
+}
+
+#[test]
+fn vulnerability_check_is_off_by_default() {
     let sandbox = Sandbox::new("brew-vulnerable-off");
     vulnerable_brew(&sandbox);
-    sandbox.config("[sources.brew]\ncheck_vulnerabilities = false\n");
 
     assert!(sandbox.tazaa(&["refresh"]).status.success());
     let log = fs::read_to_string(sandbox.root.join("brew.log")).unwrap();
@@ -144,7 +162,7 @@ fn vulnerability_check_can_be_turned_off() {
 fn a_slow_vulnerability_scan_still_reports_the_updates() {
     let sandbox = Sandbox::new("brew-vulnerable-slow");
     fake_brew(&sandbox, "brew-outdated-vulnerable.json", "/bin/sleep 30");
-    sandbox.config("[sources.brew]\ntimeout = \"3s\"\n");
+    sandbox.config("[sources.brew]\ntimeout = \"3s\"\ncheck_vulnerabilities = true\n");
 
     let started = std::time::Instant::now();
     let refresh = sandbox.tazaa(&["refresh"]);
