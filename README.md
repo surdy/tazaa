@@ -15,6 +15,7 @@ pending it prints nothing.
 - [First run](#first-run)
 - [Show the banner in every new shell](#show-the-banner-in-every-new-shell)
 - [How the cache stays fresh](#how-the-cache-stays-fresh)
+- [Commands](#commands)
 - [Configuration](#configuration)
 - [Sources](#sources)
 - [What counts as critical](#what-counts-as-critical)
@@ -168,20 +169,14 @@ This does two things, both for your user only:
    writes a file of its own, `~/.config/fish/conf.d/tazaa.fish`, which fish
    reads at every start; `config.fish` is not touched.
 
-Both run the binary by its full path, so the banner shows even where
-`~/.bashrc` runs before PATH is complete (an ssh login on Debian or Ubuntu).
-If `tazaa` was found through a symlink, the hook keeps the symlink, so
-re-pointing it at a new version needs nothing else. If you move or delete the
-binary, shells start silently and the timer skips its runs; run
-`tazaa install` again from the new place, and `tazaa doctor` reports a hook
-whose binary is gone.
+The hook prints the banner only in an interactive shell whose input and
+output are a terminal, so scripts, `scp` and `ssh host command` are not
+affected.
 
-Running it again updates both in place, including a block written by an
-older version that ran `tazaa` by name, and also brings the hooks it added
-earlier for other shells up to date. If your rc file already runs
-`tazaa init` or `tazaa banner` outside the block (for fish: in
-`config.fish`, or a `conf.d/tazaa.fish` you wrote yourself), it is left
-alone.
+Running `tazaa install` again is safe: it updates the units and the hook in
+place, including a hook written by an older version.
+
+### Other shells
 
 To choose the shells yourself, name them; `--shell` can be repeated:
 
@@ -189,42 +184,89 @@ To choose the shells yourself, name them; `--shell` can be repeated:
 tazaa install --shell zsh --shell fish
 ```
 
-The hook prints the banner only in an interactive shell whose input and
-output are a terminal, so scripts, `scp` and `ssh host command` are not
-affected. To see exactly what it runs, use `tazaa init bash`, `tazaa init
-zsh` or `tazaa init fish`. To add it by hand instead, put
-`eval "$(tazaa init bash)"` in `~/.bashrc` (`init zsh` in `~/.zshrc`), or
-`tazaa init fish | source` in `config.fish`.
+Without `--shell`, a later `tazaa install` also keeps up to date the hooks
+it added earlier for other shells.
+
+### Adding the hook by hand
+
+`tazaa init bash`, `tazaa init zsh` and `tazaa init fish` print exactly what
+the hook runs. To add it yourself, put `eval "$(tazaa init bash)"` in
+`~/.bashrc` (`init zsh` in `~/.zshrc`), or `tazaa init fish | source` in
+`config.fish`. `tazaa install` leaves a hook you added yourself alone and
+does not add a second one.
+
+### Moving or updating the binary
+
+The hook and the timer run the binary by its full path. That is why the
+banner shows even where `~/.bashrc` runs before PATH is complete, as on an
+ssh login to Debian or Ubuntu.
+
+- Replacing the binary in the same place needs nothing else.
+- If `tazaa` was found through a symlink, the hook keeps the symlink, so
+  re-pointing it at a new version needs nothing else for the hook. Run
+  `tazaa install` again to update the timer.
+- If you move or delete the binary, shells start silently and the timer
+  skips its runs. Run `tazaa install` again from the new place. `tazaa
+  doctor` reports a hook whose binary is gone.
+
+### Without systemd
 
 `tazaa install --no-timer` adds only the hook. On a machine without a systemd
 user instance (a container, WSL without systemd, some minimal distros)
 `tazaa install` does the same by itself: it says that it skipped the timer
-and succeeds. The stale kick described below then keeps the cache fresh, and
-`tazaa uninstall` still removes everything. If systemd is there but enabling
-the timer fails, `tazaa install` still adds the hook, and exits with status 1.
+and succeeds. Shells then keep the cache fresh themselves, as described
+below. If systemd is there but enabling the timer fails, `tazaa install`
+still adds the hook, and exits with status 1.
 
 ## How the cache stays fresh
 
-Every source has an interval (6 hours by default, 1 day for firmware), and a
-refresh only checks the sources that are due. The timer starts a refresh
-every hour. When a shell starts, the banner prints from the cache and, if any
-source is due, starts a refresh in the background without waiting for it (at
-most once every 5 minutes): this is the stale kick. Its results show in the
-next shell. When a systemd user manager is running, the kick starts the
-refresh as a user service (the installed one, or a transient one through
+Every source has an interval: 6 hours by default, 1 day for firmware. A
+refresh only checks the sources that are due. Two things start a refresh:
+
+- **The timer**, a few minutes after your user session starts and then
+  every hour.
+- **A new shell.** The banner prints from the cache and, if any source is
+  due, starts a refresh in the background without waiting for it, at most
+  once every 5 minutes. Its results show in the next shell.
+
+A failed check is retried after 15 minutes.
+
+### After you apply updates
+
+- **With a reboot** (firmware, a new image, a kernel): a source last checked
+  before the machine booted is due whatever its interval, so the timer's
+  first run, or your first shell, checks it again. The first shell may still
+  show the old result; the next one has the new.
+- **Without a reboot** (`brew upgrade`, `flatpak update`, `sudo dnf
+  upgrade`, `sudo apt upgrade`): the updates are still reported until that
+  source's next check, up to its interval later. To check every source now:
+
+  ```sh
+  tazaa refresh --force
+  ```
+
+### Logging out during a refresh
+
+When a systemd user manager is running, a refresh started by a new shell
+runs as a user service (the installed one, or a transient one through
 `systemd-run`), so it is not killed at logout on systems with
-`KillUserProcesses=yes`; otherwise it runs in the login session, and `tazaa
+`KillUserProcesses=yes`. Otherwise it runs in the login session, and `tazaa
 doctor` warns if logind would end it at logout.
 
-A source last checked before the machine booted is due whatever its
-interval, so updates applied by a reboot (firmware, a new image, a kernel)
-stop being reported moments after you log in: the timer's first run, or the
-kick from your first shell, checks them again. The first shell may still
-show the old result; the next one has the new. `tazaa doctor` shows such a
-source as "due now (checked before this boot)". Updates applied without a
-reboot (`brew upgrade`, `flatpak update`, `sudo dnf upgrade`, `sudo apt
-upgrade`) are still reported until that source's next check, up to its
-interval later; run `tazaa refresh --force` to check every source now.
+## Commands
+
+| Command | What it does |
+|---|---|
+| `tazaa`, `tazaa status` | Show pending updates in detail, from the cache. `--refresh` checks every source first. |
+| `tazaa refresh` | Check every source that is due and update the cache. `--force` checks every source. Exits with status 3 when a source's check failed. |
+| `tazaa banner` | Print the compact banner from the cache; silent when nothing is pending. |
+| `tazaa install` | Add the timer and the shell hook. `--shell`, `--no-timer`. |
+| `tazaa uninstall` | Remove the timer and the shell hooks. |
+| `tazaa init <shell>` | Print the shell hook for bash, zsh or fish. |
+| `tazaa doctor` | Explain what tazaa sees and what is wrong. |
+| `tazaa apt enable-refresh` | Turn on apt's daily list refresh (Debian/Ubuntu; uses `sudo`). |
+
+Interrupting a refresh (Ctrl-C) stops the checks it started.
 
 ## Configuration
 
@@ -279,20 +321,13 @@ takes effect at the next refresh.
 
 Notes:
 
-- `brew` has no critical signal unless you set `check_vulnerabilities = true`.
-  It is off by default because the scan sends the names and versions of
-  your outdated formulae to OSV.dev. With it on, tazaa asks Homebrew's own
-  vulnerability scanner (`brew vulns`, the same check behind
-  `brew outdated --vulnerable`) about outdated formulae only, and only when
-  there are some, which adds about two seconds to the check. The item says why, e.g.
-  `(formula, vulnerable: CVE-2026-137992 (high), +5 more)`. Formulae brew
-  cannot scan (no supported source URL, or installed without an SBOM) and
-  casks are never marked. With an older brew, or when the scan fails (for
-  example offline) or would overrun the source's timeout, the check reports
-  as it did before, with no error.
+- A source whose check fails keeps its error in the cache. `tazaa status`
+  shows it; the banner does not.
 - `image` reports a new image once it has been downloaded and staged, by
   `rpm-ostree upgrade` or the system's automatic updates. It then says
   "reboot needed".
+- `dnf` stays out of the way on image-based Fedora, where the system updates
+  as a whole image and the `image` source applies instead.
 - `dnf` takes "reboot needed" from dnf's own `needs-restarting` check. On
   dnf4 that comes from `dnf-plugins-core`; without it, upgrades are still
   reported, and `tazaa status` and `tazaa doctor` say the reboot state is
@@ -301,10 +336,30 @@ Notes:
 - `apt` never runs `apt update`, which needs root. If the lists were never
   fetched or are older than `stale_after`, `tazaa status` says so. See
   [apt: refreshing the package lists](#apt-refreshing-the-package-lists).
-- `dnf` stays out of the way on image-based Fedora, where the system updates
-  as a whole image and the `image` source applies instead.
-- A source whose check fails keeps its error in the cache. `tazaa status`
-  shows it; the banner does not. A failed check is retried after 15 minutes.
+
+### brew: the vulnerability check
+
+`brew` has no critical signal of its own unless you turn one on:
+
+```toml
+[sources.brew]
+check_vulnerabilities = true
+```
+
+It is off by default because the scan sends the names and versions of your
+outdated formulae to OSV.dev. With it on, tazaa asks Homebrew's own scanner
+(`brew vulns`, the check behind `brew outdated --vulnerable`; Homebrew
+7.0.10 or later) about the outdated formulae, and only when there are some.
+This adds about two seconds to the check.
+
+- A formula with any open vulnerability is critical, whatever its severity.
+  The item says why, e.g. `(formula, vulnerable: CVE-2026-137992 (high), +5
+  more)`.
+- Casks are never marked, nor are formulae brew cannot scan (no supported
+  source URL, or installed without an SBOM).
+- With an older brew, or when the scan fails (for example offline) or would
+  overrun the source's timeout, the check reports as it would with the
+  option off, with no error.
 
 ## What counts as critical
 
@@ -369,11 +424,17 @@ tazaa doctor
 ```
 
 It explains what tazaa sees, without running any check or writing anything:
-each source's state (active, not applicable, disabled) and its last check, the
-config and cache locations, whether the timer and the shell hook (for your
-login shell, and for any other shell that has one) are installed, whether `tazaa` is on PATH, and each problem with the command that
-fixes it. It exits non-zero when a source's last check failed or the config
-is invalid.
+
+- each source's state (active, not applicable, disabled), its last check and
+  when the next is due;
+- the config and cache locations;
+- whether the timer is installed, and the shell hook for your login shell
+  and for any other shell that has one;
+- whether `tazaa` is on PATH;
+- each problem, with the command that fixes it.
+
+It exits non-zero when a source's last check failed or the config is
+invalid.
 
 ## apt: refreshing the package lists
 
@@ -420,13 +481,19 @@ rm ~/.local/bin/tazaa     # or: cargo uninstall tazaa
 
 - Linux only. macOS is planned but not started.
 - The shell hook is for bash, zsh and fish only.
+- Updates applied without a reboot are still reported until the source's
+  next check; `tazaa refresh --force` checks at once.
 - `image` reports what rpm-ostree has staged. It does not look for newer
   images that have not been downloaded yet.
-- Flatpak publishes no security metadata, and Homebrew only for formulae
-  (with Homebrew 7.0.10 or later), so other updates from them are critical
-  only when a watchlist entry or an age rule applies to them.
-- The background refresh needs a systemd user manager. Without one, refreshes
-  happen only through the stale kick or when you run `tazaa refresh`.
+- Flatpak publishes no security metadata, and Homebrew's is opt-in and
+  covers formulae only, so other updates from them are critical only when a
+  watchlist entry or an age rule applies to them.
+- The timer needs a systemd user manager. Without one, refreshes happen only
+  when a new shell starts one or when you run `tazaa refresh`.
+- Unless lingering is enabled for your user (`loginctl enable-linger`),
+  systemd stops your user services shortly after your last session ends, so
+  a refresh started just before you log out can be cut short. The next
+  login checks again.
 
 ## Licence
 
