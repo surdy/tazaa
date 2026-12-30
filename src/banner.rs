@@ -156,6 +156,7 @@ mod tests {
             source: source.into(),
             checked_at: 1,
             duration_ms: 1,
+            boot_id: None,
             outcome: Outcome::Ok {
                 report: Report {
                     items,
@@ -172,6 +173,7 @@ mod tests {
             source: source.into(),
             checked_at: 1,
             duration_ms: 1,
+            boot_id: None,
             outcome: Outcome::Error {
                 message: "no network".into(),
             },

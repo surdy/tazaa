@@ -23,7 +23,7 @@
 //!
 //! # The kick
 //!
-//! The banner decides staleness from the cache, the stamps and the boot time
+//! The banner decides staleness from the cache, the stamps and the boot
 //! alone: no subprocess, no `detect()`, lenient config. When a kick is due it starts
 //! the refresh and returns at once, never waiting for it:
 //!
@@ -64,6 +64,7 @@ use anyhow::{Context, Result};
 
 use crate::cache::Cache;
 use crate::config::{Config, Enabled};
+use crate::due::Boot;
 use crate::report::CacheEntry;
 
 const LOCK: &str = ".refresh.lock";
@@ -185,7 +186,7 @@ pub fn kick_if_stale() {
         stamp(&dir.join(LAST_REFRESH)),
         stamp(&dir.join(LAST_ATTEMPT)),
         now,
-        crate::due::boot_time,
+        crate::due::current_boot,
     ) {
         return;
     }
@@ -286,53 +287,54 @@ fn intervals(config: &Config) -> HashMap<&'static str, Duration> {
 /// Whether the banner should start a refresh.
 ///
 /// - Not within [`KICK_BACKOFF`] of the last attempt, unless that attempt
-///   was made before the current boot: nothing from then is still running.
+///   was stamped before the current boot: nothing from then still runs.
 /// - Yes if no refresh has ever completed, or the last one is older than the
 ///   shortest interval (a source that only now applies, say brew was just
-///   installed, has no cache entry to go stale) or than the boot.
+///   installed, has no cache entry to go stale).
 /// - Yes if any cached entry of a known, enabled source is due by the same
 ///   rule the refresh uses ([`crate::due`]): past its interval, failed a
 ///   while ago, or checked before the boot. Entries of unknown sources are
 ///   ignored: the refresh would not update them, so they would kick forever.
 ///
-/// Once a refresh has run in this boot it has rechecked every source that
-/// was checked before it, and stamped `.last-attempt` and `.last-refresh`
-/// after it, so the boot alone never kicks twice.
+/// A refresh in this boot rechecks every source checked before it and
+/// records this boot in each, so the boot alone kicks once, even if the
+/// clock is stepped later.
 ///
-/// `boot` reads the boot time ([`crate::due::boot_time`]). It is called
-/// only when nothing else decides the answer, so a shell that kicks anyway,
-/// or has no source enabled, never reads it.
+/// `boot` reads the current boot ([`crate::due::current_boot`]). It is
+/// called only when nothing else decides the answer, so a shell that kicks
+/// anyway, or has no source enabled, never reads it.
 pub fn is_due(
     entries: &[CacheEntry],
     intervals: &HashMap<&str, Duration>,
     last_refresh: Option<u64>,
     last_attempt: Option<u64>,
     now: u64,
-    boot: impl FnOnce() -> Option<u64>,
+    boot: impl FnOnce() -> Option<Boot>,
 ) -> bool {
     let boot = LazyCell::new(boot);
     let within = |at: Option<u64>, span: Duration| {
         at.is_some_and(|at| at <= now && now - at < span.as_secs())
     };
-    let before_boot = |at: Option<u64>| at.is_some_and(|at| crate::due::before_boot(at, *boot));
     let Some(shortest) = intervals.values().min() else {
         return false;
     };
-    if within(last_attempt, KICK_BACKOFF) && !before_boot(last_attempt) {
+    if within(last_attempt, KICK_BACKOFF)
+        && !last_attempt.is_some_and(|at| crate::due::before_boot(at, boot.as_ref()))
+    {
         return false;
     }
     if !within(last_refresh, *shortest) {
         return true;
     }
-    let any_due = |boot: Option<u64>| {
+    let any_due = |boot: Option<&Boot>| {
         entries.iter().any(|entry| {
             intervals
                 .get(entry.source.as_str())
                 .is_some_and(|interval| !crate::due::is_fresh(entry, *interval, now, boot))
         })
     };
-    // The boot time is read only if nothing else has decided.
-    any_due(None) || before_boot(last_refresh) || any_due(*boot)
+    // The boot is read only if nothing else has decided.
+    any_due(None) || any_due(boot.as_ref())
 }
 
 /// Whether `tazaa install` wrote a service that runs this very binary. A
@@ -481,6 +483,7 @@ mod tests {
             source: source.into(),
             checked_at,
             duration_ms: 1,
+            boot_id: None,
             outcome: if ok {
                 Outcome::Ok {
                     report: Report::default(),
@@ -620,98 +623,93 @@ mod tests {
         assert!(!is_due(&[], &HashMap::new(), None, None, NOW, || None));
     }
 
+    /// Reads a boot at `time` whose id is "this".
+    fn booted(time: u64) -> impl Fn() -> Option<Boot> + Copy {
+        move || {
+            Some(Boot {
+                time,
+                id: Some("this".into()),
+            })
+        }
+    }
+
+    fn in_this_boot(mut entry: CacheEntry) -> CacheEntry {
+        entry.boot_id = Some("this".into());
+        entry
+    }
+
     #[test]
     fn a_check_before_the_boot_kicks_once() {
-        let boot = || Some(NOW - 600);
-        // fwupd checked an hour ago, before a boot ten minutes ago.
+        let boot = booted(NOW - 600);
+        // Checked, attempted and refreshed an hour ago, before a boot ten
+        // minutes ago.
         let before = [
             entry("flatpak", NOW - 3600, true),
             entry("fwupd", NOW - 3600, true),
         ];
+        let hour_ago = Some(NOW - 3600);
         assert!(!is_due(
             &before,
             &intervals(),
-            Some(NOW - 3600),
-            Some(NOW - 3600),
+            hour_ago,
+            hour_ago,
             NOW,
             || None
         ));
-        assert!(is_due(
-            &before,
-            &intervals(),
-            Some(NOW - 3600),
-            Some(NOW - 3600),
-            NOW,
-            boot
-        ));
+        assert!(is_due(&before, &intervals(), hour_ago, hour_ago, NOW, boot));
         // Rechecked in this boot, successfully or not: no second kick, even
         // once the back-off has passed.
         let after = [
-            entry("flatpak", NOW - 400, true),
-            entry("fwupd", NOW - 400, false),
+            in_this_boot(entry("flatpak", NOW - 400, true)),
+            in_this_boot(entry("fwupd", NOW - 400, false)),
         ];
+        let then = Some(NOW - 400);
+        assert!(!is_due(&after, &intervals(), then, then, NOW, boot));
+        // Nor after the clock is stepped forward, taking the boot time past
+        // the recheck (and the stamps) with it.
         assert!(!is_due(
             &after,
             &intervals(),
-            Some(NOW - 400),
-            Some(NOW - 400),
+            then,
+            then,
             NOW,
-            boot
+            booted(NOW - 300)
         ));
         // A failed recheck is retried after 15 minutes, as before.
-        assert!(is_due(
-            &after,
-            &intervals(),
-            Some(NOW - 400),
-            Some(NOW - 400),
-            NOW + 600,
-            boot
-        ));
+        assert!(is_due(&after, &intervals(), then, then, NOW + 600, boot));
     }
 
     #[test]
     fn an_attempt_before_the_boot_does_not_hold_off_the_kick() {
         let entries = [entry("fwupd", NOW - 240, true)];
         // Attempted 4 minutes ago, then rebooted 2 minutes ago.
-        let args = (Some(NOW - 240), Some(NOW - 240));
+        let at = Some(NOW - 240);
         assert!(is_due(
             &entries,
             &intervals(),
-            args.0,
-            args.1,
+            at,
+            at,
             NOW,
-            || Some(NOW - 120)
+            booted(NOW - 120)
         ));
-        assert!(!is_due(&entries, &intervals(), args.0, args.1, NOW, || {
-            None
-        }));
+        assert!(!is_due(&entries, &intervals(), at, at, NOW, || None));
         // Attempted in this boot: the back-off holds.
-        assert!(!is_due(&entries, &intervals(), args.0, args.1, NOW, || {
-            Some(NOW - 300)
-        }));
-    }
-
-    #[test]
-    fn a_last_refresh_before_the_boot_is_due() {
-        assert!(is_due(&[], &intervals(), Some(NOW - 60), None, NOW, || {
-            Some(NOW - 30)
-        }));
         assert!(!is_due(
-            &[],
+            &entries,
             &intervals(),
-            Some(NOW - 60),
-            None,
+            at,
+            at,
             NOW,
-            || Some(NOW - 90)
+            booted(NOW - 300)
         ));
     }
 
     #[test]
-    fn the_boot_time_is_read_only_when_it_decides() {
+    fn the_boot_is_read_only_when_it_decides() {
         let read = std::cell::Cell::new(0);
         let boot = || {
             read.set(read.get() + 1);
-            Some(NOW - 30)
+            booted(NOW - 30)()
         };
         // Never refreshed: due without it.
         assert!(is_due(&[], &intervals(), None, None, NOW, boot));

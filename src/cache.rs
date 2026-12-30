@@ -124,6 +124,7 @@ mod tests {
             source: source.into(),
             checked_at: 1,
             duration_ms: 2,
+            boot_id: None,
             outcome: Outcome::Ok {
                 report: Report::default(),
             },

@@ -92,7 +92,7 @@ pub struct Diagnosis {
     /// `systemd-run`), so logging out ends it.
     pub logind_kills_kick: bool,
     /// When the machine booted, if known: a source checked before it is due.
-    pub boot: Option<u64>,
+    pub boot: Option<due::Boot>,
 }
 
 pub struct SourceState {
@@ -460,7 +460,7 @@ pub fn diagnose(cache: &Cache) -> Diagnosis {
         logind_kills_kick: std::env::current_exe()
             .is_ok_and(|exe| crate::background::launch(&exe) == crate::background::Launch::Direct)
             && kill_user_processes(Path::new("/")) == Some(true),
-        boot: crate::due::boot_time(),
+        boot: due::current_boot(),
     }
 }
 
@@ -764,8 +764,8 @@ pub fn render(d: &Diagnosis, now: u64, colour: bool) -> String {
         let id = clean(&source.id);
         let pad = " ".repeat(width - id.chars().count());
         let (label, detail) = match source.status() {
-            Status::Active => ("active", activity(source, now, d.boot)),
-            Status::ForcedOn => ("forced on", activity(source, now, d.boot)),
+            Status::Active => ("active", activity(source, now, d.boot.as_ref())),
+            Status::ForcedOn => ("forced on", activity(source, now, d.boot.as_ref())),
             Status::NotApplicable => ("not applicable", "not detected on this machine".into()),
             Status::Disabled => ("disabled", "enabled = false in the config".into()),
             Status::Unknown => ("unknown", "detection did not finish".into()),
@@ -884,7 +884,7 @@ pub fn render(d: &Diagnosis, now: u64, colour: bool) -> String {
 
 /// When an active source was last checked, how long that took, and when the
 /// next refresh will check it again ([`crate::due`]).
-fn activity(source: &SourceState, now: u64, boot: Option<u64>) -> String {
+fn activity(source: &SourceState, now: u64, boot: Option<&due::Boot>) -> String {
     let every = config::human(source.settings.interval);
     let Some(entry) = &source.entry else {
         return format!("never checked (every {every})");
@@ -971,6 +971,7 @@ mod tests {
             source: id.into(),
             checked_at,
             duration_ms: 1500,
+            boot_id: None,
             outcome,
         }
     }
@@ -1075,7 +1076,10 @@ mod tests {
                 Some(entry("flatpak", now - 60, ok(&[]))),
             ),
         ]);
-        d.boot = Some(now - 300);
+        d.boot = Some(due::Boot {
+            time: now - 300,
+            id: None,
+        });
         let text = render(&d, now, false);
         assert!(
             text.contains(

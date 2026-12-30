@@ -16,20 +16,26 @@
 //! it and stays comparable to timestamps taken after the step:
 //!
 //! - Clock behind at boot, then stepped forward: a check made before the
-//!   step is stamped earlier than the new `btime` and is redone once; the
-//!   redo is stamped after the step, so it is not due again.
+//!   step is stamped earlier than the new `btime`.
 //! - Clock ahead at boot, then stepped back: the check is stamped in the
 //!   future and is redone by the future-stamp rule, as before.
 //!
-//! Either way a check made in this boot is stamped at or after `btime` as
-//! read at the time, so after one recheck (successful or not) a source is
-//! not due again for this reason; a failed recheck keeps its 15-minute
-//! retry. A boot time that cannot be read, is zero, or lies in the future is
-//! not used, and the rule is skipped.
+//! So that the first case does not redo a check that was made in this boot,
+//! each check also records the boot it was made in (the kernel's boot id,
+//! [`CacheEntry::boot_id`]), and a check from this boot is never before it,
+//! whatever the clock did. Once a source has been rechecked in this boot,
+//! successfully or not, it is not due again for this reason; a failed
+//! recheck keeps its 15-minute retry. A check without a boot id (an older
+//! tazaa, no `/proc`) falls back to the time alone, which a clock step can
+//! make due once more, and then it has one.
 //!
-//! `TAZAA_BOOT_TIME`, when set, replaces `/proc/stat`: unix seconds, or
-//! anything else (say, empty) for "unknown". It is for tests, which must
-//! not depend on when the host booted.
+//! A boot time that cannot be read, is zero, or lies in the future is not
+//! used, and the rule is skipped.
+//!
+//! `TAZAA_BOOT_TIME`, when set, replaces what the kernel says: the boot time
+//! in unix seconds, or anything else (say, empty) for "unknown", and no boot
+//! id either way. It is for tests, which must not depend on when or whether
+//! the host booted.
 
 use std::time::Duration;
 
@@ -41,6 +47,15 @@ use crate::report::{CacheEntry, Outcome};
 pub const ERROR_RETRY: Duration = Duration::from_secs(15 * 60);
 
 const PROC_STAT: &str = "/proc/stat";
+
+/// The current boot, as far as the kernel says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Boot {
+    /// When it started, in unix seconds.
+    pub time: u64,
+    /// The kernel's id for it, if known.
+    pub id: Option<String>,
+}
 
 /// When a cached source will next be checked.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -62,8 +77,8 @@ pub enum Why {
 }
 
 /// When `entry`, a source due every `interval`, will next be checked, given
-/// the current time and the boot time (if known).
-pub fn next_check(entry: &CacheEntry, interval: Duration, now: u64, boot: Option<u64>) -> Next {
+/// the current time and boot (if known).
+pub fn next_check(entry: &CacheEntry, interval: Duration, now: u64, boot: Option<&Boot>) -> Next {
     let wait = match entry.outcome {
         Outcome::Ok { .. } => interval,
         Outcome::Error { .. } => interval.min(ERROR_RETRY),
@@ -71,7 +86,7 @@ pub fn next_check(entry: &CacheEntry, interval: Duration, now: u64, boot: Option
     if entry.checked_at > now {
         return Next::Now(Why::Future);
     }
-    if before_boot(entry.checked_at, boot) {
+    if checked_before(entry, boot) {
         return Next::Now(Why::BeforeBoot);
     }
     let at = entry.checked_at.saturating_add(wait.as_secs());
@@ -83,24 +98,39 @@ pub fn next_check(entry: &CacheEntry, interval: Duration, now: u64, boot: Option
 }
 
 /// Whether a cached result is recent enough to skip a new check.
-pub fn is_fresh(entry: &CacheEntry, interval: Duration, now: u64, boot: Option<u64>) -> bool {
+pub fn is_fresh(entry: &CacheEntry, interval: Duration, now: u64, boot: Option<&Boot>) -> bool {
     matches!(next_check(entry, interval, now, boot), Next::At(_))
 }
 
-/// Whether something stamped `at` happened before the current boot. False
-/// when the boot time is unknown.
-pub fn before_boot(at: u64, boot: Option<u64>) -> bool {
-    boot.is_some_and(|boot| at < boot)
+/// Whether this check was made before the current boot. False when the
+/// boot is unknown, or the check names this very boot.
+fn checked_before(entry: &CacheEntry, boot: Option<&Boot>) -> bool {
+    let Some(boot) = boot else {
+        return false;
+    };
+    let this_boot = entry.boot_id.is_some() && entry.boot_id == boot.id;
+    !this_boot && before_boot(entry.checked_at, Some(boot))
 }
 
-/// The current boot's start in unix seconds, if it can be trusted: see the
-/// module docs. One small read of `/proc/stat`.
-pub fn boot_time() -> Option<u64> {
-    let boot = match std::env::var_os("TAZAA_BOOT_TIME") {
-        Some(value) => value.to_str()?.trim().parse().ok(),
-        None => btime(&std::fs::read_to_string(PROC_STAT).ok()?),
-    };
-    trusted(boot, crate::now())
+/// Whether something stamped `at` (wall-clock time alone) happened before
+/// the current boot. False when the boot is unknown.
+pub fn before_boot(at: u64, boot: Option<&Boot>) -> bool {
+    boot.is_some_and(|boot| at < boot.time)
+}
+
+/// The current boot, if its time can be read and trusted: see the module
+/// docs. Two small reads under `/proc`.
+pub fn current_boot() -> Option<Boot> {
+    if let Some(value) = std::env::var_os("TAZAA_BOOT_TIME") {
+        let time = value.to_str()?.trim().parse().ok();
+        return trusted(time, crate::now()).map(|time| Boot { time, id: None });
+    }
+    let time = btime(&std::fs::read_to_string(PROC_STAT).ok()?);
+    let time = trusted(time, crate::now())?;
+    Some(Boot {
+        time,
+        id: crate::seen::boot_id(),
+    })
 }
 
 /// The `btime` line of `/proc/stat`.
@@ -130,6 +160,7 @@ mod tests {
             source: "x".into(),
             checked_at,
             duration_ms: 0,
+            boot_id: None,
             outcome: if ok {
                 Outcome::Ok {
                     report: Report::default(),
@@ -157,6 +188,19 @@ mod tests {
         assert!(!is_fresh(&ok, Duration::ZERO, 10_000, None));
     }
 
+    /// A boot at `time` whose id is "this".
+    fn booted(time: u64) -> Boot {
+        Boot {
+            time,
+            id: Some("this".into()),
+        }
+    }
+
+    fn in_boot(mut entry: CacheEntry, id: &str) -> CacheEntry {
+        entry.boot_id = Some(id.into());
+        entry
+    }
+
     #[test]
     fn next_check_says_when_and_why() {
         let ok = entry(true, 10_000);
@@ -167,7 +211,7 @@ mod tests {
         );
         assert_eq!(next_check(&ok, HOUR, 9_000, None), Next::Now(Why::Future));
         assert_eq!(
-            next_check(&ok, HOUR, 10_060, Some(10_030)),
+            next_check(&ok, HOUR, 10_060, Some(&booted(10_030))),
             Next::Now(Why::BeforeBoot)
         );
         assert_eq!(
@@ -180,27 +224,17 @@ mod tests {
     fn a_check_before_the_boot_is_due_whatever_its_interval() {
         let day = 24 * HOUR;
         let now = 100_000;
-        // Checked an hour ago, booted half an hour ago.
-        assert!(!is_fresh(
-            &entry(true, now - 3600),
-            day,
-            now,
-            Some(now - 1800)
-        ));
+        let boot = booted(now - 1800);
+        let boot = Some(&boot);
+        // Checked an hour ago, booted half an hour ago; with or without the
+        // id of the boot it was made in.
+        assert!(!is_fresh(&entry(true, now - 3600), day, now, boot));
+        let earlier = in_boot(entry(true, now - 3600), "earlier");
+        assert!(!is_fresh(&earlier, day, now, boot));
         // Checked after the boot: the interval decides, as before.
-        assert!(is_fresh(
-            &entry(true, now - 600),
-            day,
-            now,
-            Some(now - 1800)
-        ));
+        assert!(is_fresh(&entry(true, now - 600), day, now, boot));
         // A check in the very second of the boot is not before it.
-        assert!(is_fresh(
-            &entry(true, now - 1800),
-            day,
-            now,
-            Some(now - 1800)
-        ));
+        assert!(is_fresh(&entry(true, now - 1800), day, now, boot));
         // Unknown boot time: as before.
         assert!(is_fresh(&entry(true, now - 3600), day, now, None));
     }
@@ -208,7 +242,8 @@ mod tests {
     #[test]
     fn a_recheck_in_this_boot_is_not_due_again_for_the_boot() {
         let now = 100_000;
-        let boot = Some(now - 1800);
+        let boot = booted(now - 1800);
+        let boot = Some(&boot);
         // Failed on the recheck: the 15-minute retry applies, not the boot.
         let failed = entry(false, now - 60);
         assert_eq!(next_check(&failed, HOUR, now, boot), Next::At(now + 840));
@@ -227,20 +262,34 @@ mod tests {
         let (boot, step) = (50_000, 5 * 3600);
         let checked = boot + 300;
         let now = boot + 600 + step;
-        let after_step = Some(boot + step);
+        let after_step = booted(boot + step);
+        let after_step = Some(&after_step);
+        // A check that names this boot is not before it, passed or failed.
+        for ok in [true, false] {
+            let this = in_boot(entry(ok, checked), "this");
+            assert!(!checked_before(&this, after_step), "ok: {ok}");
+        }
+        assert!(is_fresh(
+            &in_boot(entry(true, checked), "this"),
+            day,
+            now,
+            after_step
+        ));
+        // Without a boot id (an older tazaa) it is redone once, stamped
+        // after the step, and then not due again.
         assert!(!is_fresh(&entry(true, checked), day, now, after_step));
-        // Redone once, stamped after the step: not due again.
         assert!(is_fresh(&entry(true, now), day, now + 60, after_step));
 
         // Booted with the clock ahead; the check is in the future once the
         // clock is stepped back, and redone by that rule; then fresh.
         let checked = 90_000;
         let now = 80_000;
+        let boot = booted(79_000);
         assert_eq!(
-            next_check(&entry(true, checked), day, now, Some(79_000)),
+            next_check(&entry(true, checked), day, now, Some(&boot)),
             Next::Now(Why::Future)
         );
-        assert!(is_fresh(&entry(true, now), day, now + 60, Some(79_000)));
+        assert!(is_fresh(&entry(true, now), day, now + 60, Some(&boot)));
     }
 
     #[test]

@@ -42,7 +42,7 @@ pub fn refresh(cache: &Cache, config: &Config, force: bool) -> Result<bool> {
             (source, settings)
         })
         .collect();
-    check_all(cache, jobs, force, GRACE, due::boot_time())
+    check_all(cache, jobs, force, GRACE, due::current_boot())
 }
 
 struct Done {
@@ -66,14 +66,15 @@ enum Step {
 /// arrives, so one slow source never holds back another. Detection runs on
 /// the source's thread too, under the same timeout, in case it is slow.
 /// Results are recorded on this thread alone, so the first-seen record
-/// ([`crate::seen`]) has a single writer. `boot` is the boot time, if known:
-/// a source checked before it is due whatever its interval ([`crate::due`]).
+/// ([`crate::seen`]) has a single writer. `boot` is the current boot, if
+/// known: a source checked before it is due whatever its interval, and each
+/// check records the boot it was made in ([`crate::due`]).
 fn check_all(
     cache: &Cache,
     jobs: Vec<(Box<dyn Source>, Settings)>,
     force: bool,
     grace: Duration,
-    boot: Option<u64>,
+    boot: Option<due::Boot>,
 ) -> Result<bool> {
     let cached: HashMap<String, CacheEntry> = cache
         .read_all()
@@ -86,6 +87,7 @@ fn check_all(
         cache,
         seen: &mut seen,
         boot_id: boot_id.as_deref(),
+        boot: boot.as_ref(),
     };
     let (tx, rx) = mpsc::channel::<Done>();
     // index -> (id, timeout, when it started)
@@ -100,7 +102,7 @@ fn check_all(
         let fresh = !force
             && cached
                 .get(id)
-                .is_some_and(|e| due::is_fresh(e, settings.interval, crate::now(), boot));
+                .is_some_and(|e| due::is_fresh(e, settings.interval, crate::now(), boot.as_ref()));
         let started = Instant::now();
         let tx = tx.clone();
         let deadline = started + settings.timeout;
@@ -208,6 +210,7 @@ struct Recorder<'a> {
     cache: &'a Cache,
     seen: &'a mut Seen,
     boot_id: Option<&'a str>,
+    boot: Option<&'a due::Boot>,
 }
 
 impl Recorder<'_> {
@@ -232,6 +235,7 @@ impl Recorder<'_> {
             source: id.to_string(),
             checked_at,
             duration_ms: elapsed.as_millis() as u64,
+            boot_id: self.boot.and_then(|b| b.id.clone()),
             outcome,
         })?;
         if ok {
@@ -426,6 +430,60 @@ mod tests {
                 message: "timed out after 300ms".into()
             }
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checks_before_the_boot_are_redone_and_record_this_boot() {
+        let (cache, dir) = cache("boot");
+        let run = |boot: Option<due::Boot>| {
+            check_all(
+                &cache,
+                vec![job("a", "echo pkg", 10_000), job("b", "exit 3", 10_000)],
+                false,
+                GRACE,
+                boot,
+            )
+            .unwrap();
+            ["a", "b"].map(|id| {
+                cache
+                    .read_all()
+                    .into_iter()
+                    .find(|e| e.source == id)
+                    .unwrap()
+            })
+        };
+        let first = run(None);
+        assert!(first.iter().all(|e| e.boot_id.is_none()));
+        // Moved back before a boot: both redone (the failure well inside
+        // its retry), and stamped with the boot.
+        for entry in &first {
+            let mut old = entry.clone();
+            old.checked_at -= 120;
+            cache.write(&old).unwrap();
+        }
+        let boot = || {
+            Some(due::Boot {
+                time: crate::now() - 60,
+                id: Some("this".into()),
+            })
+        };
+        let second = run(boot());
+        for (before, after) in first.iter().zip(&second) {
+            assert!(after.checked_at >= before.checked_at, "{after:?}");
+            assert_eq!(after.boot_id.as_deref(), Some("this"));
+        }
+        // Not again, even with the boot time moved past them (a clock step).
+        let stepped = due::Boot {
+            time: crate::now() + 1,
+            id: Some("this".into()),
+        };
+        let mut moved = second;
+        for entry in &mut moved {
+            entry.checked_at = stepped.time - 1;
+            cache.write(entry).unwrap();
+        }
+        assert_eq!(run(Some(stepped)), moved);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

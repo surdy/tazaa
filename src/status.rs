@@ -161,6 +161,7 @@ mod tests {
             source: "flatpak".into(),
             checked_at: 1_000,
             duration_ms: 5,
+            boot_id: None,
             outcome: Outcome::Ok {
                 report: Report {
                     items,
@@ -201,6 +202,7 @@ mod tests {
             source: "flatpak".into(),
             checked_at: 1_000,
             duration_ms: 5,
+            boot_id: None,
             outcome: Outcome::Error {
                 message: "no network".into(),
             },

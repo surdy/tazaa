@@ -53,6 +53,11 @@ pub struct CacheEntry {
     /// Seconds since the Unix epoch.
     pub checked_at: u64,
     pub duration_ms: u64,
+    /// The kernel's id for the boot the check was made in, when known: it
+    /// tells a check made in this boot from one made before it, even after
+    /// the clock is stepped. See [`crate::due`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     #[serde(flatten)]
     pub outcome: Outcome,
 }
