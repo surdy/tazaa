@@ -4,6 +4,7 @@ mod banner;
 mod cache;
 mod config;
 mod doctor;
+mod due;
 mod hook;
 mod install;
 mod refresh;

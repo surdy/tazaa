@@ -44,6 +44,8 @@ impl Home {
             .env("XDG_CACHE_HOME", self.path("cache"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_RUNTIME_DIR", self.path("run"))
+            // Not the host's boot time: "unknown", unless a test sets one.
+            .env("TAZAA_BOOT_TIME", "")
             .stdin(Stdio::null());
         cmd
     }
@@ -590,6 +592,61 @@ fn fresh_cache_does_not_kick_and_a_recent_kick_backs_off() {
     fs::remove_file(home.path("cache/tazaa/.last-refresh")).unwrap();
     assert!(home.tazaa(&["banner"]).status.success());
     assert!(home.wait_for_refresh(Duration::from_secs(15)));
+    assert_eq!(home.flatpak_runs(), 2);
+}
+
+#[test]
+fn a_check_before_the_boot_kicks_once() {
+    let home = Home::new("kick-boot");
+    home.slow_flatpak(0);
+    assert!(home.tazaa(&["refresh"]).status.success());
+    let now = std::time::SystemTime::now();
+    let secs = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    // Checked, attempted and completed an hour ago, inside the 6h interval;
+    // the machine booted half an hour ago.
+    let entry = home.path("cache/tazaa/flatpak.json");
+    let text = fs::read_to_string(&entry).unwrap();
+    fs::write(&entry, set_checked_at(&text, secs - 3600)).unwrap();
+    let backdate = |stamp: &str, ago: u64| {
+        fs::File::options()
+            .write(true)
+            .open(home.path(&format!("cache/tazaa/{stamp}")))
+            .unwrap()
+            .set_modified(now - Duration::from_secs(ago))
+            .unwrap();
+    };
+    backdate(".last-attempt", 3600);
+    backdate(".last-refresh", 3600);
+    let boot = (secs - 1800).to_string();
+    let banner = |boot: &str| {
+        let out = home
+            .command(env!("CARGO_BIN_EXE_tazaa"), &["banner"])
+            .env("TAZAA_BOOT_TIME", boot)
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    };
+
+    // Without a boot time, nothing is due.
+    banner("");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(home.flatpak_runs(), 1);
+
+    banner(&boot);
+    assert!(wait_for(Duration::from_secs(15), || {
+        home.flatpak_runs() == 2 && fs::read_to_string(&entry).unwrap() != text
+    }));
+    // Let the kicked refresh finish (it stamps .last-refresh last).
+    assert!(wait_for(Duration::from_secs(15), || {
+        fs::metadata(home.path("cache/tazaa/.last-refresh"))
+            .and_then(|m| m.modified())
+            .is_ok_and(|m| m > now - Duration::from_secs(60))
+    }));
+
+    // Rechecked in this boot: no second kick, even past the back-off.
+    backdate(".last-attempt", 600);
+    banner(&boot);
+    thread::sleep(Duration::from_millis(500));
     assert_eq!(home.flatpak_runs(), 2);
 }
 

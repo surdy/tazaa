@@ -201,6 +201,16 @@ refresh as a user service (the installed one, or a transient one through
 `KillUserProcesses=yes`; otherwise it runs in the login session, and `tazaa
 doctor` warns if logind would end it at logout.
 
+A source last checked before the machine booted is due whatever its
+interval, so updates applied by a reboot (firmware, a new image, a kernel)
+stop being reported moments after you log in: the timer's first run, or the
+kick from your first shell, checks them again. The first shell may still
+show the old result; the next one has the new. `tazaa doctor` shows such a
+source as "due now (checked before this boot)". Updates applied without a
+reboot (`brew upgrade`, `flatpak update`, `sudo dnf upgrade`, `sudo apt
+upgrade`) are still reported until that source's next check, up to its
+interval later; run `tazaa refresh --force` to check every source now.
+
 ## Configuration
 
 The config file is `~/.config/tazaa/config.toml`

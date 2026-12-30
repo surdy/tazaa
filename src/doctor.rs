@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 
 use crate::cache::Cache;
 use crate::config::{self, Config, Enabled, Settings};
+use crate::due::{self, Next, Why};
 use crate::hook::Shell;
 use crate::install::HookRuns;
-use crate::refresh::ERROR_RETRY;
 use crate::report::{CacheEntry, Outcome};
 use crate::source::{self, Source, process};
 
@@ -91,6 +91,8 @@ pub struct Diagnosis {
     /// spawn the refresh in the login session (no user bus or no
     /// `systemd-run`), so logging out ends it.
     pub logind_kills_kick: bool,
+    /// When the machine booted, if known: a source checked before it is due.
+    pub boot: Option<u64>,
 }
 
 pub struct SourceState {
@@ -458,6 +460,7 @@ pub fn diagnose(cache: &Cache) -> Diagnosis {
         logind_kills_kick: std::env::current_exe()
             .is_ok_and(|exe| crate::background::launch(&exe) == crate::background::Launch::Direct)
             && kill_user_processes(Path::new("/")) == Some(true),
+        boot: crate::due::boot_time(),
     }
 }
 
@@ -761,8 +764,8 @@ pub fn render(d: &Diagnosis, now: u64, colour: bool) -> String {
         let id = clean(&source.id);
         let pad = " ".repeat(width - id.chars().count());
         let (label, detail) = match source.status() {
-            Status::Active => ("active", activity(source, now)),
-            Status::ForcedOn => ("forced on", activity(source, now)),
+            Status::Active => ("active", activity(source, now, d.boot)),
+            Status::ForcedOn => ("forced on", activity(source, now, d.boot)),
             Status::NotApplicable => ("not applicable", "not detected on this machine".into()),
             Status::Disabled => ("disabled", "enabled = false in the config".into()),
             Status::Unknown => ("unknown", "detection did not finish".into()),
@@ -880,27 +883,21 @@ pub fn render(d: &Diagnosis, now: u64, colour: bool) -> String {
 }
 
 /// When an active source was last checked, how long that took, and when the
-/// next refresh will check it again.
-fn activity(source: &SourceState, now: u64) -> String {
+/// next refresh will check it again ([`crate::due`]).
+fn activity(source: &SourceState, now: u64, boot: Option<u64>) -> String {
     let every = config::human(source.settings.interval);
     let Some(entry) = &source.entry else {
         return format!("never checked (every {every})");
-    };
-    let wait = match entry.outcome {
-        Outcome::Ok { .. } => source.settings.interval,
-        // A failure is retried sooner; see `refresh::is_fresh`.
-        Outcome::Error { .. } => source.settings.interval.min(ERROR_RETRY),
     };
     let checked = if entry.checked_at > now {
         "checked in the future (clock changed?)".to_string()
     } else {
         format!("checked {} ago", span(now - entry.checked_at))
     };
-    let due_at = entry.checked_at.saturating_add(wait.as_secs());
-    let due = if entry.checked_at > now || due_at <= now {
-        "due now".to_string()
-    } else {
-        format!("next due in {}", span(due_at - now))
+    let due = match due::next_check(entry, source.settings.interval, now, boot) {
+        Next::At(at) => format!("next due in {}", span(at - now)),
+        Next::Now(Why::BeforeBoot) => "due now (checked before this boot)".to_string(),
+        Next::Now(Why::Interval | Why::Future) => "due now".to_string(),
     };
     let failed = if source.failed().is_some() {
         ", failed"
@@ -1008,6 +1005,7 @@ mod tests {
             on_path: true,
             version: "0.1.0",
             logind_kills_kick: false,
+            boot: None,
         }
     }
 
@@ -1058,6 +1056,44 @@ mod tests {
         );
         assert!(text.contains("none found"), "{text}");
         assert!(d.findings(now).is_empty());
+    }
+
+    #[test]
+    fn a_source_checked_before_the_boot_is_due_now() {
+        let now = 10_000;
+        let mut d = diagnosis(vec![
+            source(
+                "fwupd",
+                Enabled::Auto,
+                Some(true),
+                Some(entry("fwupd", now - 600, ok(&[]))),
+            ),
+            source(
+                "flatpak",
+                Enabled::Auto,
+                Some(true),
+                Some(entry("flatpak", now - 60, ok(&[]))),
+            ),
+        ]);
+        d.boot = Some(now - 300);
+        let text = render(&d, now, false);
+        assert!(
+            text.contains(
+                "checked 10m ago, took 1.5s, due now (checked before this boot) (every 1h)\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("checked 1m ago, took 1.5s, next due in 59m (every 1h)\n"),
+            "{text}"
+        );
+        // Unknown boot time: as before.
+        d.boot = None;
+        let text = render(&d, now, false);
+        assert!(
+            text.contains("checked 10m ago, took 1.5s, next due in 50m"),
+            "{text}"
+        );
     }
 
     #[test]

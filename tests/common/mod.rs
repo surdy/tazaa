@@ -44,6 +44,11 @@ impl Sandbox {
     }
 
     pub fn tazaa(&self, args: &[&str]) -> Output {
+        self.tazaa_with(args, &[])
+    }
+
+    /// [`Self::tazaa`] with extra environment, e.g. a boot time.
+    pub fn tazaa_with(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_tazaa"))
             .args(args)
             .env("PATH", self.root.join("bin"))
@@ -55,6 +60,9 @@ impl Sandbox {
             .env_remove("ZDOTDIR")
             // The banner's stale kick would refresh behind the test's back.
             .env("TAZAA_NO_KICK", "1")
+            // Not the host's boot time: "unknown", unless a test sets one.
+            .env("TAZAA_BOOT_TIME", "")
+            .envs(env.iter().copied())
             .output()
             .unwrap()
     }

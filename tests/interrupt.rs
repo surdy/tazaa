@@ -124,6 +124,7 @@ esac"#,
             .env("PATH", self.path("bin"))
             .env("XDG_CACHE_HOME", self.path("cache"))
             .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("TAZAA_BOOT_TIME", "")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

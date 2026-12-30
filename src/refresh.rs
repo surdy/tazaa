@@ -10,14 +10,10 @@ use anyhow::{Result, anyhow};
 
 use crate::cache::Cache;
 use crate::config::{self, Config, Enabled, Settings};
+use crate::due;
 use crate::report::{CacheEntry, Outcome, Report};
 use crate::seen::{self, Seen};
 use crate::source::{self, Source, process};
-
-/// A failed check is retried after this long, or after its interval if that
-/// is shorter: a flaky network should not hide updates for a whole interval,
-/// and retrying on every shell start would be noise.
-pub const ERROR_RETRY: Duration = Duration::from_secs(15 * 60);
 
 /// How long past its timeout a check that is stuck outside a command (where
 /// it cannot be killed) gets before it is recorded as timed out and left.
@@ -46,17 +42,7 @@ pub fn refresh(cache: &Cache, config: &Config, force: bool) -> Result<bool> {
             (source, settings)
         })
         .collect();
-    check_all(cache, jobs, force, GRACE)
-}
-
-/// Whether a cached result is recent enough to skip a new check.
-pub(crate) fn is_fresh(entry: &CacheEntry, interval: Duration, now: u64) -> bool {
-    let wait = match entry.outcome {
-        Outcome::Ok { .. } => interval,
-        Outcome::Error { .. } => interval.min(ERROR_RETRY),
-    };
-    // A timestamp from the future (clock change) is not trusted.
-    entry.checked_at <= now && now - entry.checked_at < wait.as_secs()
+    check_all(cache, jobs, force, GRACE, due::boot_time())
 }
 
 struct Done {
@@ -80,12 +66,14 @@ enum Step {
 /// arrives, so one slow source never holds back another. Detection runs on
 /// the source's thread too, under the same timeout, in case it is slow.
 /// Results are recorded on this thread alone, so the first-seen record
-/// ([`crate::seen`]) has a single writer.
+/// ([`crate::seen`]) has a single writer. `boot` is the boot time, if known:
+/// a source checked before it is due whatever its interval ([`crate::due`]).
 fn check_all(
     cache: &Cache,
     jobs: Vec<(Box<dyn Source>, Settings)>,
     force: bool,
     grace: Duration,
+    boot: Option<u64>,
 ) -> Result<bool> {
     let cached: HashMap<String, CacheEntry> = cache
         .read_all()
@@ -93,11 +81,11 @@ fn check_all(
         .map(|e| (e.source.clone(), e))
         .collect();
     let mut seen = Seen::load(cache);
-    let boot = seen::boot_id();
+    let boot_id = seen::boot_id();
     let mut recorder = Recorder {
         cache,
         seen: &mut seen,
-        boot: boot.as_deref(),
+        boot_id: boot_id.as_deref(),
     };
     let (tx, rx) = mpsc::channel::<Done>();
     // index -> (id, timeout, when it started)
@@ -112,7 +100,7 @@ fn check_all(
         let fresh = !force
             && cached
                 .get(id)
-                .is_some_and(|e| is_fresh(e, settings.interval, crate::now()));
+                .is_some_and(|e| due::is_fresh(e, settings.interval, crate::now(), boot));
         let started = Instant::now();
         let tx = tx.clone();
         let deadline = started + settings.timeout;
@@ -219,7 +207,7 @@ fn check_all(
 struct Recorder<'a> {
     cache: &'a Cache,
     seen: &'a mut Seen,
-    boot: Option<&'a str>,
+    boot_id: Option<&'a str>,
 }
 
 impl Recorder<'_> {
@@ -230,7 +218,7 @@ impl Recorder<'_> {
         let ok = result.is_ok();
         let outcome = match result {
             Ok(report) => {
-                self.seen.observe(id, &report, checked_at, self.boot);
+                self.seen.observe(id, &report, checked_at, self.boot_id);
                 Outcome::Ok { report }
             }
             Err(err) => {
@@ -356,6 +344,7 @@ mod tests {
             ],
             false,
             GRACE,
+            None,
         )
         .unwrap();
         assert!(!ok);
@@ -403,6 +392,7 @@ mod tests {
                 vec![(Box::new(stuck), settings), job("quick", "true", 10_000)],
                 true,
                 Duration::from_millis(200),
+                None,
             )
             .unwrap();
             assert!(!ok, "{name}");
@@ -429,7 +419,7 @@ mod tests {
             ..Script::default()
         };
         let (_, settings) = job("late", "", 300);
-        assert!(!check_all(&cache, vec![(Box::new(late), settings)], false, GRACE).unwrap());
+        assert!(!check_all(&cache, vec![(Box::new(late), settings)], false, GRACE, None).unwrap());
         assert_eq!(
             outcome(&cache, "late"),
             Outcome::Error {
@@ -442,7 +432,7 @@ mod tests {
     #[test]
     fn first_seen_survives_failures_and_follows_the_cache() {
         let (cache, dir) = cache("seen");
-        let run = |jobs| check_all(&cache, jobs, true, GRACE).unwrap();
+        let run = |jobs| check_all(&cache, jobs, true, GRACE, None).unwrap();
         assert!(run(vec![
             job("a", "echo pkg", 10_000),
             job("b", "echo x", 10_000)
@@ -479,38 +469,5 @@ mod tests {
             Outcome::Ok { report } => report,
             other => panic!("{other:?}"),
         }
-    }
-
-    fn entry(outcome: Outcome, checked_at: u64) -> CacheEntry {
-        CacheEntry {
-            source: "x".into(),
-            checked_at,
-            duration_ms: 0,
-            outcome,
-        }
-    }
-
-    #[test]
-    fn freshness() {
-        let hour = Duration::from_secs(3600);
-        let ok = Outcome::Ok {
-            report: Report::default(),
-        };
-        let err = Outcome::Error {
-            message: "no network".into(),
-        };
-        assert!(is_fresh(&entry(ok.clone(), 10_000), hour, 10_000 + 3599));
-        assert!(!is_fresh(&entry(ok.clone(), 10_000), hour, 10_000 + 3600));
-        // Errors are retried sooner.
-        assert!(is_fresh(&entry(err.clone(), 10_000), hour, 10_000 + 899));
-        assert!(!is_fresh(&entry(err.clone(), 10_000), hour, 10_000 + 900));
-        assert!(!is_fresh(
-            &entry(err, 10_000),
-            Duration::from_secs(60),
-            10_000 + 60
-        ));
-        // A check stamped in the future is redone.
-        assert!(!is_fresh(&entry(ok.clone(), 20_000), hour, 10_000));
-        assert!(!is_fresh(&entry(ok, 10_000), Duration::ZERO, 10_000));
     }
 }
